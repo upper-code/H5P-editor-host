@@ -173,6 +173,18 @@ test('concurrent language requests reach editor, player and AJAX without changin
         await new Promise((resolve) => setImmediate(resolve));
         languages.push(['editor', language]);
         return { integration: {}, scripts: [], styles: [] };
+      },
+      // The book root a new content opens on (root-library.ts).
+      libraryManager: {
+        listInstalledLibraries: async () => ({
+          'VMB.InteractiveBook': [
+            {
+              machineName: 'VMB.InteractiveBook',
+              majorVersion: 1,
+              minorVersion: 8
+            }
+          ]
+        })
       }
     },
     h5pPlayer: {

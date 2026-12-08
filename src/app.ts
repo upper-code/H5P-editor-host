@@ -1,11 +1,11 @@
 import path from 'path';
-import os from 'os';
 import crypto from 'crypto';
 import fsSync from 'fs';
 import fs from 'fs/promises';
-import { pipeline } from 'stream/promises';
+import { finished, pipeline } from 'stream/promises';
 import type { Logger } from 'pino';
 import express, { NextFunction, Request, Response } from 'express';
+import type { IContentMetadata } from '@lumieducation/h5p-server';
 import fileUpload, { UploadedFile } from 'express-fileupload';
 import { bookSizeLimits } from './book-size';
 import { requestLanguageFromUrl } from './language';
@@ -20,15 +20,20 @@ import {
   acknowledgeOperation,
   pendingOperations,
   listContent,
-  storedBookId
+  storedBookId,
+  type MutationResult
 } from './content-transactions';
 import envNumber, {
   editorMaxUploadBytes,
   envTimerMs,
-  mutationWaitMs as readMutationWaitMs
+  exportMinimumFreeBytes,
+  mutationWaitMs as readMutationWaitMs,
+  publicationExportSlots,
+  publicationExportTimeoutMs
 } from './env';
 import HostError, {
   ContentLockTimeout,
+  contentNotFound,
   mapContentNotFound,
   maskedServerErrorMessage
 } from './errors';
@@ -84,6 +89,31 @@ import renderContent from './routes/player-html';
 import { h5pHostRoutePrefix } from './route-prefix';
 import { createLicensesHandler } from './licenses';
 import { savePayload } from './save-payload';
+import {
+  FINGERPRINT_POLICY_VERSION,
+  PackageFingerprintError,
+  fingerprintPattern
+} from './archive-fingerprint';
+import {
+  SNAPSHOT_POLICY_VERSION,
+  type SnapshotAnalysis,
+  type SourceSnapshot,
+  type SourceSnapshotDescription,
+  analyzeSnapshot,
+  archiveReadPolicy,
+  assertPublishableLibraries,
+  exportSizeBound,
+  snapshotTokenPattern,
+  sourceSnapshot
+} from './publication-snapshot';
+import { ExportReads, guardExportReads } from './export-reads';
+import {
+  ensureExportDirectory,
+  exportDirectoryOf,
+  exportFileName,
+  isOutOfSpace,
+  sweepExportFiles
+} from './export-files';
 import ckeditorSource from '../sources/ckeditor5-source.json';
 
 interface HostRequest<P = Request['params']> extends Request<P> {
@@ -326,7 +356,7 @@ function assertAllowedParentOrigin(
  * `/ready`. Reported on `/ready` so an embedder built against another version
  * can refuse to go live instead of failing on the first save.
  */
-export const EMBEDDING_CONTRACT_VERSION = 11;
+export const EMBEDDING_CONTRACT_VERSION = 12;
 // History: 1 — flat save body, ready/saving/saved/error DTOs; 2 (2026-09-07) —
 // the bridge also posts `changed` once the editor has unsaved input, and
 // `/ready` reports the provisioned library `bundle`; 3 (2026-09-08) — content
@@ -372,6 +402,17 @@ export const EMBEDDING_CONTRACT_VERSION = 11;
 // any other such reference, on any save or import, is refused with
 // `422 paste-source-refused`, and `check-media-size` no longer reads or counts
 // another book's file.
+// 12 (2026-11-15) — stage H's source save: a mutation (save, generation,
+// import, book id) with `X-Source-Snapshot: want` also answers
+// `sourceSnapshot` — the source snapshot of the state it left, taken under its
+// own exclusive lock — or `sourceSnapshot: null` with `sourceSnapshotError`
+// (always for a replayed key); new route
+// `GET /api/v1/content/:contentId/source-snapshot`; `/ready` carries
+// `source`; and the editor page reads an embedder's save answer that is an
+// `application/x-ndjson` progress stream (`progress`, `saved`, a final
+// `success` or `error`), posting `save-progress` and a `saved` DTO with
+// `sourceSave`. Bumped with Shelf's `H5P_HOST_CONTRACT_VERSION` (plan §12): the
+// two are deployed together.
 // Additive changes an older embedder cannot trip over do not bump it.
 // Also additive (2026-10-12): a package with a root `vmbExam` is stored whole
 // (same route, headers and answer; other packages unchanged).
@@ -387,6 +428,18 @@ export const EMBEDDING_CONTRACT_VERSION = 11;
 // Also additive (2026-10-15): the editor's `error` DTO with
 // `library-missing` carries `notInstalled` (whether the player and the
 // download fail too); an embedder reads its absence as `true`.
+
+/**
+ * The request header a mutation asks for its source snapshot with (`want`).
+ */
+const sourceSnapshotHeader = 'x-source-snapshot';
+
+/**
+ * The version of the streamed save answer the editor page reads
+ * (`web/editor-host.js`, docs/USAGE.md "Source snapshot"), reported on
+ * `/ready` as `source.saveStreamVersion`.
+ */
+const SAVE_STREAM_VERSION = 1;
 
 export default function createHostApp(
   appRoot: string,
@@ -534,7 +587,31 @@ export default function createHostApp(
       // rather than discover the mismatch as a silent handshake timeout in the
       // browser. Already public: every response carries them in
       // `Content-Security-Policy: frame-ancestors`. Empty means `'self'` only.
-      allowedParents: [...allowedParentOrigins]
+      allowedParents: [...allowedParentOrigins],
+      // The publication snapshot routes and the policy versions they speak
+      // (docs/USAGE.md, "Publication snapshot"). Additive: an embedder that
+      // finds no such field publishes the legacy way.
+      publication: {
+        snapshotPolicyVersion: SNAPSHOT_POLICY_VERSION,
+        fingerprintPolicyVersion: FINGERPRINT_POLICY_VERSION,
+        archiveReadPolicyVersion: archiveReadPolicy.version,
+        // How long one publication export may take here, so the embedder
+        // sizes its own waits on these routes from it.
+        exportTimeoutMs: publicationExportTimeout
+      },
+      // What a source save (stage H) relies on (docs/USAGE.md, "Source
+      // snapshot"): mutations answer their source snapshot on request,
+      // `GET …/source-snapshot` answers the current one, and the editor
+      // page reads a streamed save answer of this version.
+      source: {
+        snapshotPolicyVersion: SNAPSHOT_POLICY_VERSION,
+        libraryManifestVersion: SNAPSHOT_POLICY_VERSION,
+        saveStreamVersion: SAVE_STREAM_VERSION,
+        // The cancellation budget of one source snapshot: past it a mutation
+        // that asked for one answers without it (a file read that never
+        // returns is not cut short, as in the mutation itself).
+        snapshotTimeoutMs: publicationExportTimeout
+      }
     });
   }
 
@@ -715,11 +792,16 @@ export default function createHostApp(
   // lock for as long as the client's download, and a slow client would then
   // block every save of the tenant. The route builds the package under the
   // lock but streams it out from a temp file with the lock already released.
+  // The publication preflight, the content JSON and the source snapshot take
+  // the lock only while they read the stored files, so they take their own
+  // too (either path, with or without a trailing slash).
   root.use((req, res, next) => {
     if (
       !['GET', 'HEAD'].includes(req.method) ||
       !/^\/(?:api\/v1\/content|h5p\/params)\//i.test(req.path) ||
-      /^\/api\/v1\/content\/[^/]+\/download$/i.test(req.path)
+      /^\/api\/v1\/content\/[^/]+\/(?:download|publication-preflight|content-json|source-snapshot)\/?$/i.test(
+        req.path
+      )
     ) {
       next();
       return;
@@ -750,6 +832,10 @@ export default function createHostApp(
   // `H5P_HOST_MUTATION_WAIT_MS` in this queue and then the whole of it again on
   // the lock file — twice as late as the budget names.
   const mutationWaitMs = readMutationWaitMs();
+  // Read once, before the port opens, like every numeric setting.
+  const publicationExportSlotCount = publicationExportSlots();
+  const exportMinFreeBytes = exportMinimumFreeBytes();
+  const publicationExportTimeout = publicationExportTimeoutMs();
   const tails = new Map<string, Promise<void>>();
   function tenantLock(req: Request, res: Response, next: NextFunction): void {
     (req as HostRequest).mutationDeadline = Date.now() + mutationWaitMs;
@@ -878,8 +964,36 @@ export default function createHostApp(
       operationId: req.get('idempotency-key'),
       revision: ifMatchRevision(req),
       maxDeltaBytes: limit,
-      waitMs: deadline === undefined ? undefined : deadline - Date.now()
+      waitMs: deadline === undefined ? undefined : deadline - Date.now(),
+      // Not in the fingerprint either: it asks what to answer, not what to
+      // write, so a retry may add or drop it and still replay the record.
+      ...(sourceSnapshotWanted(req)
+        ? {
+            inspect: (
+              result: MutationResult,
+              { replayed }: { replayed: boolean }
+            ) => mutationSourceSnapshot(req as HostRequest, result, replayed)
+          }
+        : {})
     };
+  }
+
+  /**
+   * Whether a mutation asks for the source snapshot of the state it leaves
+   * (`X-Source-Snapshot: want`, docs/USAGE.md "Source snapshot"). Hashing the
+   * whole book and its libraries under the exclusive lock costs a save time,
+   * so only an embedder that sends the book's source on asks; any other value
+   * is refused rather than ignored.
+   */
+  function sourceSnapshotWanted(req: Request): boolean {
+    const raw = req.get(sourceSnapshotHeader);
+    if (raw === undefined) return false;
+    if (raw !== 'want') {
+      throw new HostError('Invalid source snapshot request.', 400, {
+        code: 'invalid-source-snapshot-request'
+      });
+    }
+    return true;
   }
 
   /** The declared usage reason of a mutating request, validated. */
@@ -1100,6 +1214,7 @@ export default function createHostApp(
     }
   });
 
+  // A generated book: new content, so on the book root only (root-library.ts).
   root.post('/api/v1/generated-content', tenantLock, async (req, res, next) => {
     try {
       const hostReq = req as HostRequest;
@@ -1112,7 +1227,8 @@ export default function createHostApp(
         fingerprint: req.body,
         save: () =>
           saveEditorContent(hostReq.ctx, hostReq.user, 'new', req.body, {
-            bookId: 'keep'
+            bookId: 'keep',
+            bookRoot: true
           })
       });
       res.status(201).json(result);
@@ -1367,7 +1483,7 @@ export default function createHostApp(
         );
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-          throw new HostError('Content not found.', 404);
+          throw contentNotFound();
         }
         throw error;
       }
@@ -1385,7 +1501,7 @@ export default function createHostApp(
       } catch (error) {
         // A directory without `content.json` is no stored content either.
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-          throw new HostError('Content not found.', 404);
+          throw contentNotFound();
         }
         throw error;
       }
@@ -1402,95 +1518,811 @@ export default function createHostApp(
     }
   });
 
-  root.get('/api/v1/content/:contentId/download', async (req, res, next) => {
-    const hostReq = req as HostRequest<{ contentId: string }>;
-    let tempFile: string | undefined = path.join(
-      os.tmpdir(),
-      `h5p-export-${crypto.randomUUID()}.h5p`
+  // Publication exports — the preflight, the source snapshot, the content
+  // JSON and a download pinned to a source snapshot — are admitted only within
+  // `H5P_HOST_PUBLICATION_EXPORT_SLOTS` for the process and one per tenant:
+  // each reads a whole book, and the pinned download holds its package in a
+  // temp file (hundreds of megabytes for a large book). Over either the
+  // answer is `503 editor-staging-busy` with `Retry-After`, before anything
+  // is read: the embedder holds its own user's lock meanwhile, so waiting
+  // here would only stretch its deadline. A slot is held until the work it
+  // admitted has ended — the route waits for it —, and a pinned download's
+  // until its body has been read. A plain download keeps its old behaviour
+  // and takes no slot.
+  let publicationExportsInFlight = 0;
+  const publicationExportsByTenant = new Map<string, number>();
+  const stagingBusy = (message: string, retryAfterSeconds = 30) =>
+    new HostError(message, 503, {
+      code: 'editor-staging-busy',
+      // A large book's export takes tens of seconds to minutes.
+      retryAfterSeconds
+    });
+  // Space comes back when other work ends or an operator frees it, not when
+  // a slot does.
+  const shortOfSpace = () =>
+    stagingBusy(
+      'The editor service is short of temporary disk space. Try again later.',
+      120
+    );
+  /**
+   * A full volume or an exhausted quota met while writing an export is the
+   * same condition the check before it refuses up front: `503
+   * editor-staging-busy`, not a masked 500.
+   */
+  const outOfSpaceAsBusy = (error: unknown) =>
+    isOutOfSpace(error) ? shortOfSpace() : error;
+  /**
+   * Refuses a publication package of at most `bound` bytes that would leave
+   * the export volume less than `H5P_HOST_EXPORT_MIN_FREE_BYTES` free. One
+   * look at the volume before the package is written: what other exports
+   * are still writing is not counted (docs/DESIGN_DECISIONS.md), and a
+   * volume that fills up all the same answers the same `503` from the write.
+   */
+  async function assertExportRoom(bound: number): Promise<void> {
+    if (exportMinFreeBytes <= 0) return;
+    const volume = await fs.statfs(exportDirectory);
+    if (volume.bavail * volume.bsize - bound < exportMinFreeBytes) {
+      throw shortOfSpace();
+    }
+  }
+
+  interface PublicationSlot {
+    release(): void;
+  }
+
+  function takePublicationExportSlot(tenantId: string): PublicationSlot {
+    if (publicationExportsInFlight >= publicationExportSlotCount) {
+      throw stagingBusy(
+        'Another publication export is running. Try again shortly.'
+      );
+    }
+    if ((publicationExportsByTenant.get(tenantId) ?? 0) >= 1) {
+      throw stagingBusy(
+        'Another publication export of this account is running. Try again ' +
+          'shortly.'
+      );
+    }
+    publicationExportsInFlight += 1;
+    publicationExportsByTenant.set(tenantId, 1);
+    let released = false;
+    return {
+      release() {
+        if (released) return;
+        released = true;
+        publicationExportsInFlight -= 1;
+        publicationExportsByTenant.delete(tenantId);
+      }
+    };
+  }
+
+  // Every export of this instance is written to a directory of its own
+  // (src/export-files.ts). A start removes what a process that died (a crash,
+  // a kill past the shutdown grace) left there, and nothing of a live one.
+  const exportDirectory = exportDirectoryOf(tenants.uploadStagingDirectory);
+  void sweepExportFiles(exportDirectory).catch((error) =>
+    log.warn(
+      { err: error },
+      'Could not sweep the export files a dead process left behind'
+    )
+  );
+
+  /**
+   * The cancellation of one publication export: the client hanging up before
+   * the answer is complete (also before this was called), or
+   * `H5P_HOST_PUBLICATION_EXPORT_TIMEOUT_MS` passing. The signal stops the
+   * hashing and the export between files and within one; the route still
+   * waits for the work to end before it answers, and frees its slot and the
+   * content lock then. `done` ends the watch.
+   */
+  function publicationExportSignal(res: Response): {
+    signal: AbortSignal;
+    done(): void;
+  } {
+    const controller = new AbortController();
+    // A code `isClientGone` knows: the client's own leaving is logged as
+    // that, not as a failure of the host.
+    const gone = () =>
+      Object.assign(new Error('The client closed the request.'), {
+        code: 'ECONNABORTED'
+      });
+    const onClose = () => {
+      if (!res.writableEnded) controller.abort(gone());
+    };
+    res.once('close', onClose);
+    if (res.destroyed || res.req.socket?.destroyed) controller.abort(gone());
+    const timer = setTimeout(() => {
+      // Logged now, not with the answer: the answer waits for the work to
+      // stop, and work on a volume that stopped answering never does — this
+      // line is then the host's only trace of it.
+      (res.req as HostRequest).log?.error(
+        { path: res.req.path },
+        'Publication export passed its deadline; its answer waits for its ' +
+          'work to stop'
+      );
+      controller.abort(
+        new HostError(
+          'The publication export took too long. Try again later.',
+          503,
+          { code: 'publication-export-timeout', retryAfterSeconds: 30 }
+        )
+      );
+    }, publicationExportTimeout);
+    timer.unref?.();
+    return {
+      signal: controller.signal,
+      done() {
+        clearTimeout(timer);
+        res.off('close', onClose);
+      }
+    };
+  }
+
+  /** What a cancelled publication export answers: why it was cancelled. */
+  function cancellationOr(signal: AbortSignal | undefined, error: unknown) {
+    return signal?.aborted && signal.reason instanceof Error
+      ? signal.reason
+      : error;
+  }
+
+  /**
+   * The source snapshot token a request pins its export to
+   * (`X-Source-Snapshot-Token`), validated; `undefined` when absent. Like
+   * `If-Match`, a present header always conditions the request.
+   */
+  function expectedSnapshotToken(req: Request): string | undefined {
+    const raw = req.get('x-source-snapshot-token');
+    if (raw === undefined) return undefined;
+    if (!snapshotTokenPattern.test(raw)) {
+      throw new HostError('Invalid source snapshot token.', 400, {
+        code: 'invalid-snapshot-token'
+      });
+    }
+    return raw;
+  }
+
+  /**
+   * Reads stored JSON through h5p-server for a publication: its storage
+   * parses without catching, and JSON it cannot parse (or one behind a byte
+   * order mark) is a package the catalogue would refuse.
+   */
+  async function readForPublication<T>(read: () => Promise<T>): Promise<T> {
+    try {
+      return await read();
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        throw new PackageFingerprintError(
+          'The stored h5p.json or content.json is not valid JSON.'
+        );
+      }
+      throw error;
+    }
+  }
+
+  /** The stored state of one content as a publication reads it. */
+  interface PublicationSource {
+    /** `h5p.json` and `content.json`, parsed as the exporter parses them. */
+    metadata: IContentMetadata;
+    parameters: unknown;
+    revision: string;
+    snapshot: SourceSnapshot;
+  }
+
+  /**
+   * Reads the state every publication route works from, the one way they
+   * all read it: the stored JSON as the exporter reads it (its content
+   * storage, parsed and nothing else — h5p-server's `getContent` would fail
+   * on a malformed dependency list with a bare TypeError first), the
+   * revision, the checks of a publication export (`422
+   * publication-package-invalid`, `422 library-missing`) and the source
+   * snapshot. The caller holds the content lock — shared, or exclusive right
+   * after a mutation — so all of it describes one stored state, and the pins
+   * are checked against that state: `pin.revision` (an `If-Match`, or the
+   * revision a mutation answered; `412 ContentRevisionMismatch` with
+   * `changed`) before anything is hashed, `pin.token` (a source snapshot
+   * token; `412 SourceSnapshotMismatch`) after. A check outside the lock
+   * could accept one state and work on another.
+   *
+   * The signal is checked between the phases and stops the hashing within a
+   * file; a read of the stored JSON or of the directory that never returns
+   * is not cut short.
+   */
+  async function readPublicationSource(
+    hostReq: HostRequest,
+    contentId: string,
+    signal: AbortSignal,
+    pin: { revision?: string; token?: string },
+    changed = 'The content changed before it could be exported.'
+  ): Promise<PublicationSource> {
+    const contentRoot = hostReq.ctx.paths.content;
+    const editor = hostReq.ctx.h5pEditor;
+    signal.throwIfAborted();
+    const metadata = await readForPublication(() =>
+      editor.contentStorage.getMetadata(contentId, hostReq.user)
+    );
+    const parameters: unknown = await readForPublication(() =>
+      editor.contentStorage.getParameters(contentId, hostReq.user)
+    );
+    const revision = await contentRevision(contentRoot, contentId);
+    if (pin.revision !== undefined && pin.revision !== revision) {
+      throw new HostError(changed, 412, { code: 'ContentRevisionMismatch' });
+    }
+    signal.throwIfAborted();
+    await assertPublishableLibraries(editor, metadata, parameters);
+    signal.throwIfAborted();
+    const snapshot = await sourceSnapshot(
+      editor,
+      contentRoot,
+      contentId,
+      signal,
+      hostReq.user
+    );
+    if (pin.token !== undefined && pin.token !== snapshot.token) {
+      throw new HostError(
+        'The content, its media or its libraries changed since the ' +
+          'publication was prepared.',
+        412,
+        { code: 'SourceSnapshotMismatch' }
+      );
+    }
+    return { metadata, parameters, revision, snapshot };
+  }
+
+  /**
+   * The source snapshot of one stored content as the embedder's source save
+   * (stage H, docs/USAGE.md "Source snapshot") stores it next to the package
+   * it sends on: the token the pinned download of that package must present,
+   * the library manifest, and the `h5p.json` fields and content size the
+   * catalogue's source registry keeps. The caller holds the content lock —
+   * exclusive right after a mutation, shared otherwise — so the token, the
+   * revision and the fields describe one stored state
+   * (`readPublicationSource`, whose checks run first: a token the pinned
+   * download would refuse to export is no use). `expected.revision` (an
+   * `If-Match`, or the revision a mutation answered) is checked under that
+   * lock (`412 ContentRevisionMismatch`); `expected.contentBytes` is the size
+   * a mutation already measured, so the directory is not walked twice.
+   */
+  async function describeSource(
+    hostReq: HostRequest,
+    contentId: string,
+    signal: AbortSignal,
+    expected: { revision?: string; contentBytes?: number } = {}
+  ): Promise<SourceSnapshotDescription> {
+    const contentRoot = hostReq.ctx.paths.content;
+    const { metadata, revision, snapshot } = await readPublicationSource(
+      hostReq,
+      contentId,
+      signal,
+      { revision: expected.revision },
+      'The content changed before its source snapshot was taken.'
+    );
+    // The measure a save reports as `savedBytes` and the embedder charges to
+    // its quota: the content directory, not the package.
+    const contentBytes =
+      expected.contentBytes ??
+      (await directorySize(path.join(contentRoot, contentId)));
+    // A deadline passed during the last phase still answers the timeout.
+    signal.throwIfAborted();
+    const text = (value: unknown) =>
+      typeof value === 'string' && value ? value : null;
+    return {
+      contentId,
+      revision,
+      bookId: bookIdOfMetadata(metadata) ?? null,
+      title: text(metadata.title),
+      mainLibrary: text(metadata.mainLibrary),
+      contentBytes,
+      sourceSnapshotToken: snapshot.token,
+      snapshotPolicyVersion: SNAPSHOT_POLICY_VERSION,
+      libraryManifestHash: snapshot.libraryManifestHash,
+      libraryManifestVersion: SNAPSHOT_POLICY_VERSION,
+      exportSizeBound: exportSizeBound(snapshot)
+    };
+  }
+
+  /**
+   * The source snapshot a mutation answers when the embedder asked for it
+   * (`X-Source-Snapshot: want`): taken under the mutation's own exclusive
+   * lock, so it is exactly the state this write left. A replayed key answers
+   * none (`source-snapshot-replayed`): its write may lie behind a later one
+   * that replaced media under the same revision, which the content no longer
+   * tells apart, so the embedder takes the current snapshot as an action of
+   * its own (`GET …/source-snapshot`). The write is published before this
+   * runs, so a snapshot that cannot be taken never fails the answer: it says
+   * why in `sourceSnapshotError` instead, with `sourceSnapshot: null`.
+   */
+  async function mutationSourceSnapshot(
+    hostReq: HostRequest,
+    result: MutationResult,
+    replayed: boolean
+  ): Promise<{
+    sourceSnapshot?: SourceSnapshotDescription | null;
+    sourceSnapshotError?: {
+      code: string;
+      message: string;
+      retryAfterSeconds?: number;
+    };
+  }> {
+    // A deletion leaves nothing to describe.
+    if (result.revision === undefined) return {};
+    if (replayed) {
+      return {
+        sourceSnapshot: null,
+        sourceSnapshotError: {
+          code: 'source-snapshot-replayed',
+          message:
+            'This answer repeats an earlier save, so it carries no source ' +
+            'snapshot of its own. Read the current one.'
+        }
+      };
+    }
+    let watch: ReturnType<typeof publicationExportSignal> | undefined;
+    try {
+      watch = publicationExportSignal(hostReq.res as Response);
+      return {
+        sourceSnapshot: await describeSource(
+          hostReq,
+          result.contentId,
+          watch.signal,
+          { revision: result.revision, contentBytes: result.savedBytes }
+        )
+      };
+    } catch (error) {
+      const reason = cancellationOr(watch?.signal, error);
+      // A coded HostError was written to be read by the embedder (the 412,
+      // the 422s, the timeout); anything else is this host's failure.
+      if (reason instanceof HostError && reason.code) {
+        return {
+          sourceSnapshot: null,
+          sourceSnapshotError: {
+            code: reason.code,
+            message: reason.message,
+            ...(reason.retryAfterSeconds === undefined
+              ? {}
+              : { retryAfterSeconds: reason.retryAfterSeconds })
+          }
+        };
+      }
+      if (!watch?.signal.aborted) {
+        hostReq.log.error(
+          { err: reason, contentId: result.contentId },
+          'Could not take the source snapshot of a saved content'
+        );
+      }
+      return {
+        sourceSnapshot: null,
+        sourceSnapshotError: {
+          code: 'source-snapshot-failed',
+          message:
+            'The source snapshot of the saved content could not be taken.'
+        }
+      };
+    } finally {
+      watch?.done();
+    }
+  }
+
+  interface BuiltExport {
+    /** The package, a private temp file the caller now owns. */
+    file: string;
+    filename: string;
+    /** The revision the package was built from. */
+    revision: string;
+    bookId: string | null;
+    snapshot?: SourceSnapshot;
+  }
+
+  /**
+   * Builds the `.h5p` export of one content into a private temp file under a
+   * *shared* content lock — an export walks the whole content directory, so it
+   * must not straddle the rename that publishes a save — held only for as
+   * long as the bytes take to reach the file, never for as long as a client
+   * takes to download them. `exportContent` resolves before its pipe
+   * finishes (see PackageExporter), so the write stream's `finish` is the
+   * true end of the build, and the lock is held until then.
+   *
+   * `pin.revision` (an `If-Match`) is checked against the same locked state
+   * the export then reads: a check outside the lock could accept one state
+   * and export another. A mismatch is a `412` before anything is exported.
+   *
+   * Every file the exporter opens is tracked (export-reads.ts): a read error
+   * fails the export rather than the process, and a failure of any kind
+   * closes what it opened and refuses what it asks for next, so h5p-server's
+   * exporter — which offers no way to stop it — ends promptly. The content
+   * lock is held until it has: a save must not replace files the exporter is
+   * still opening.
+   *
+   * A publication export (`publication`) is pinned to a source snapshot
+   * token too, checked under the same lock (`readPublicationSource`), looks
+   * for room for its size bound on the export volume before it writes, and
+   * stops on its signal.
+   */
+  async function buildExport(
+    hostReq: HostRequest<{ contentId: string }>,
+    contentId: string,
+    pin: { revision?: string },
+    publication?: { token: string; signal: AbortSignal }
+  ): Promise<BuiltExport> {
+    const contentRoot = hostReq.ctx.paths.content;
+    const editor = hostReq.ctx.h5pEditor;
+    const file = path.join(
+      exportDirectory,
+      exportFileName(publication ? 'publication' : 'export')
     );
     try {
-      assertContentId(req.params.contentId);
-      const contentId = req.params.contentId;
-      // Build the package under a *shared* content lock — an export walks the
-      // whole content directory, so it must not straddle the rename that
-      // publishes a save — but only for as long as the bytes take to reach a
-      // local temp file, never for as long as the client takes to download
-      // them. `exportContent` resolves before its pipe finishes (see
-      // PackageExporter), so the write stream's `finish` is the true end of
-      // the build, and the lock is held until then. The cost is one export's
-      // worth of temp disk in exchange for saves that a slow download can no
-      // longer block.
-      const filename = await withContentLock(
-        hostReq.ctx.paths.content,
+      publication?.signal.throwIfAborted();
+      await ensureExportDirectory(exportDirectory);
+      return await withContentLock(
+        contentRoot,
         async () => {
-          const content = await hostReq.ctx.h5pEditor.getContent(
-            contentId,
-            hostReq.user
-          );
-          // Check against the same locked snapshot that exportContent reads.
-          // A check outside this lock could accept one revision and export
-          // another if a writer commits between the check and the export.
-          const expectedRevision = ifMatchRevision(req);
-          if (expectedRevision !== undefined) {
-            const revision = await contentRevision(
-              hostReq.ctx.paths.content,
-              contentId
-            );
-            if (expectedRevision !== revision) {
-              throw new HostError(
-                'The content changed before it could be exported.',
-                412,
-                { code: 'ContentRevisionMismatch' }
-              );
+          let metadata: IContentMetadata;
+          let revision = '';
+          let snapshot: SourceSnapshot | undefined;
+          if (publication) {
+            ({ metadata, revision, snapshot } = await readPublicationSource(
+              hostReq,
+              contentId,
+              publication.signal,
+              { revision: pin.revision, token: publication.token }
+            ));
+            await assertExportRoom(exportSizeBound(snapshot));
+            publication.signal.throwIfAborted();
+          } else {
+            metadata = (await editor.getContent(contentId, hostReq.user)).h5p;
+            if (pin.revision !== undefined) {
+              revision = await contentRevision(contentRoot, contentId);
+              if (pin.revision !== revision) {
+                throw new HostError(
+                  'The content changed before it could be exported.',
+                  412,
+                  { code: 'ContentRevisionMismatch' }
+                );
+              }
             }
           }
-          // The OS temp directory is shared with every local user: the package
-          // is one tenant's whole content, so it is created private, and `wx`
-          // refuses a name someone else planted there first.
-          const out = fsSync.createWriteStream(tempFile!, {
+          // The package is one tenant's whole content, so it is created
+          // private, and `wx` refuses a name that is somehow taken already.
+          const out = fsSync.createWriteStream(file, {
             flags: 'wx',
             mode: 0o600
           });
           const written = new Promise<void>((resolve, reject) => {
             out.once('finish', resolve);
-            out.once('error', reject);
+            out.on('error', reject);
           });
           // Disk errors can arrive while exportContent is still adding files.
           // Observe them now; awaiting the original promise below still fails.
           written.catch(() => undefined);
-          try {
-            await hostReq.ctx.h5pEditor.exportContent(
-              contentId,
-              out,
-              hostReq.user
+          const reads = new ExportReads((reason) => out.destroy(reason));
+          out.on('error', (error) => reads.fail(error));
+          const onAbort = () => {
+            const reason = publication!.signal.reason;
+            reads.fail(
+              reason instanceof Error ? reason : new Error(String(reason))
             );
+          };
+          publication?.signal.addEventListener('abort', onAbort, {
+            once: true
+          });
+          guardExportReads(editor.contentStorage);
+          guardExportReads(editor.libraryManager);
+          try {
+            try {
+              await reads.run(() =>
+                editor.exportContent(contentId, out, hostReq.user)
+              );
+            } catch (error) {
+              // The exporter failed and will never end its output: close what
+              // it opened, and the file.
+              reads.fail(
+                error instanceof Error ? error : new Error(String(error))
+              );
+              throw error;
+            }
             await written;
           } catch (error) {
             out.destroy();
-            throw error;
+            // A file destroyed before it was opened is still created once
+            // the open completes: remove it after the stream closed.
+            await finished(out).catch(() => undefined);
+            await fs.rm(file, { force: true }).catch(() => undefined);
+            // The first failure is the cause; what the torn-down streams
+            // raised after it is not.
+            throw reads.reason ?? error;
+          } finally {
+            publication?.signal.removeEventListener('abort', onAbort);
           }
-          return `${String(content.h5p.title || 'interactive-book')
-            .replace(/[^A-Za-z0-9._-]+/g, '-')
-            .slice(0, 100)}.h5p`;
+          return {
+            file,
+            filename: `${String(metadata.title || 'interactive-book')
+              .replace(/[^A-Za-z0-9._-]+/g, '-')
+              .slice(0, 100)}.h5p`,
+            revision,
+            bookId: bookIdOfMetadata(metadata) ?? null,
+            snapshot
+          };
         },
         { mode: 'shared' }
       );
-      // The lock is gone; hand ownership of the temp file to the response and
-      // remove it once the download completes or the client drops.
-      const file = tempFile;
-      tempFile = undefined;
-      res.once('close', () => {
-        fs.rm(file, { force: true }).catch(() => undefined);
-      });
-      res.attachment(filename);
+    } catch (error) {
+      await fs.rm(file, { force: true }).catch(() => undefined);
+      // A cancelled publication export answers with the reason it was
+      // cancelled for, not with whatever the torn-down stream raised.
+      throw outOfSpaceAsBusy(cancellationOr(publication?.signal, error));
+    }
+  }
+
+  /**
+   * What the export of one content would be, for the routes that describe it
+   * without building it — the preflight and the content JSON, which must
+   * agree on the fingerprint of one snapshot (the embedder takes the base of
+   * a content-only publication from the first and the catalogue checks it
+   * against the second's). The state is read under the shared content lock,
+   * pinned as `readPublicationSource` pins it; the analysis runs with the lock
+   * given back, from the hashes and the parsed JSON alone (it reads library
+   * semantics, which change only with the host stopped). The caller holds a
+   * publication slot. A deadline passed during the analysis, which no signal
+   * stops, still answers the timeout.
+   */
+  async function analyzePublication(
+    hostReq: HostRequest,
+    contentId: string,
+    signal: AbortSignal,
+    pin: { revision?: string; token?: string }
+  ): Promise<PublicationSource & { analysis: SnapshotAnalysis }> {
+    const source = await withContentLock(
+      hostReq.ctx.paths.content,
+      () => readPublicationSource(hostReq, contentId, signal, pin),
+      { mode: 'shared' }
+    );
+    const analysis = await analyzeSnapshot(
+      hostReq.ctx.h5pEditor,
+      source.snapshot,
+      source.metadata,
+      source.parameters
+    );
+    signal.throwIfAborted();
+    return { ...source, analysis };
+  }
+
+  root.get('/api/v1/content/:contentId/download', async (req, res, next) => {
+    const hostReq = req as HostRequest<{ contentId: string }>;
+    let file: string | undefined;
+    let slot: PublicationSlot | undefined;
+    let watch: ReturnType<typeof publicationExportSignal> | undefined;
+    try {
+      assertContentId(req.params.contentId);
+      const contentId = req.params.contentId;
+      // A publication pins its export to the source snapshot its preflight
+      // answered, together with the revision (docs/USAGE.md, "Publication
+      // snapshot"); without the header this is the plain download.
+      const token = expectedSnapshotToken(req);
+      const revision = ifMatchRevision(req);
+      if (token !== undefined && revision === undefined) {
+        throw new HostError(
+          'An export pinned to a source snapshot needs If-Match too.',
+          428,
+          { code: 'publication-precondition-required' }
+        );
+      }
+      if (token !== undefined) {
+        slot = takePublicationExportSlot(hostReq.tenant.distributorId);
+        watch = publicationExportSignal(res);
+      }
+      const built = await buildExport(
+        hostReq,
+        contentId,
+        { revision },
+        token !== undefined && watch
+          ? { token, signal: watch.signal }
+          : undefined
+      );
+      file = built.file;
+      // A deadline that passed, or a client that left, while the lock was
+      // given back is still that: the package is removed below.
+      watch?.signal.throwIfAborted();
+      watch?.done();
+      // The lock is gone; the file is streamed out and removed below, once
+      // the download completes or the client drops — also when it dropped
+      // while the package was being built. A pinned download keeps its slot
+      // (and so its share of the export volume) until then: the embedder
+      // reads it while it uploads it on.
+      if (built.snapshot) {
+        res.setHeader('X-Source-Snapshot-Token', built.snapshot.token);
+        res.setHeader('X-Content-Revision', built.revision);
+      }
+      res.attachment(built.filename);
       res.setHeader('Content-Length', (await fs.stat(file)).size);
       await pipeline(fsSync.createReadStream(file), res);
     } catch (error) {
-      if (tempFile)
-        await fs.rm(tempFile, { force: true }).catch(() => undefined);
       next(mapContentNotFound(error));
+    } finally {
+      watch?.done();
+      if (file) await fs.rm(file, { force: true }).catch(() => undefined);
+      slot?.release();
     }
   });
+
+  // The publication preflight (docs/USAGE.md, "Publication snapshot"): what
+  // the embedder needs before it sends anything — the source snapshot token
+  // to pin the export to, the archive fingerprint that tells a patch from a
+  // minor, an upper bound of the size, and the catalogue limits the export
+  // would exceed. It builds no package: under the shared content lock it
+  // hashes the files the export would pack (the token), and from those
+  // hashes and the stored JSON it derives what that export would be
+  // (`analyzeSnapshot`). `If-Match`, when sent, is checked under the same
+  // lock (412).
+  root.get(
+    '/api/v1/content/:contentId/publication-preflight',
+    async (req, res, next) => {
+      const hostReq = req as HostRequest<{ contentId: string }>;
+      let slot: PublicationSlot | undefined;
+      let watch: ReturnType<typeof publicationExportSignal> | undefined;
+      try {
+        assertContentId(req.params.contentId);
+        const contentId = req.params.contentId;
+        const pinned = ifMatchRevision(req);
+        slot = takePublicationExportSlot(hostReq.tenant.distributorId);
+        watch = publicationExportSignal(res);
+        const { analysis, ...state } = await analyzePublication(
+          hostReq,
+          contentId,
+          watch.signal,
+          { revision: pinned }
+        );
+        res.json({
+          contentId,
+          revision: state.revision,
+          bookId: bookIdOfMetadata(state.metadata) ?? null,
+          sourceSnapshotToken: state.snapshot.token,
+          snapshotPolicyVersion: SNAPSHOT_POLICY_VERSION,
+          libraryManifestHash: state.snapshot.libraryManifestHash,
+          sourceArchiveFingerprint: analysis.sourceArchiveFingerprint,
+          fingerprintPolicyVersion: FINGERPRINT_POLICY_VERSION,
+          fingerprintStable: analysis.fingerprintStable,
+          exportSizeBound: analysis.exportSizeBound,
+          entryCount: analysis.entryCount,
+          inflatedBytes: analysis.inflatedBytes,
+          contentJsonBytes: analysis.contentJsonBytes,
+          rootVmbExam: analysis.rootVmbExam,
+          archiveReadPolicy: {
+            version: archiveReadPolicy.version,
+            exceededLimits: analysis.exceededLimits
+          }
+        });
+      } catch (error) {
+        next(mapContentNotFound(cancellationOr(watch?.signal, error)));
+      } finally {
+        watch?.done();
+        slot?.release();
+      }
+    }
+  );
+
+  // The current source snapshot of one content (stage H, docs/USAGE.md
+  // "Source snapshot"): what a source save that follows no mutation of its
+  // own pins its export to, and what the embedder compares with the source
+  // the catalogue holds to tell whether the working copy is the one stored
+  // there. Builds no package; under the shared content lock it hashes the
+  // files the export would pack, as the preflight does, within a publication
+  // slot. `If-Match`, when sent, is checked under the same lock (412).
+  root.get(
+    '/api/v1/content/:contentId/source-snapshot',
+    async (req, res, next) => {
+      const hostReq = req as HostRequest<{ contentId: string }>;
+      let slot: PublicationSlot | undefined;
+      let watch: ReturnType<typeof publicationExportSignal> | undefined;
+      try {
+        const contentId = assertContentId(req.params.contentId);
+        const pinned = ifMatchRevision(req);
+        slot = takePublicationExportSlot(hostReq.tenant.distributorId);
+        watch = publicationExportSignal(res);
+        const { signal } = watch;
+        const description = await withContentLock(
+          hostReq.ctx.paths.content,
+          () =>
+            describeSource(hostReq, contentId, signal, { revision: pinned }),
+          { mode: 'shared' }
+        );
+        // A deadline that passed while the lock was given back is still one,
+        // as in the pinned download.
+        signal.throwIfAborted();
+        res.json(description);
+      } catch (error) {
+        next(mapContentNotFound(cancellationOr(watch?.signal, error)));
+      } finally {
+        watch?.done();
+        slot?.release();
+      }
+    }
+  );
+
+  // The parameters of a content-only publication — stage F's surface
+  // (docs/USAGE.md, "Publication snapshot"): `content/content.json`
+  // exactly as the export of the pinned snapshot writes it, given only while
+  // the rest of that export still has the base fingerprint the caller names.
+  // No package is built for it: like the preflight, the route derives what
+  // the export would be from the files it hashes under the shared content
+  // lock (`analyzePublication`, pinned against the real exporter by
+  // test/publication-snapshot.test.js), and the export's `content.json` is
+  // the parsed parameters written back (`SnapshotAnalysis.contentJson`).
+  // The host cannot know what the catalogue holds: the caller names the base
+  // (its `editor-links` value) and the catalogue checks it again. Everything is
+  // required: `If-Match`, `X-Source-Snapshot-Token` and
+  // `X-Expected-Archive-Fingerprint`. Another base is `409 archive-changed`:
+  // the change has to be published as a whole package — also when the export
+  // renames a file of the snapshot, which leaves it no fingerprint to compare.
+  // A base of another fingerprint policy (a well-formed `fp1:` one too) is
+  // malformed here, `400 invalid-archive-fingerprint`: it could never equal
+  // this export's.
+  root.get(
+    '/api/v1/content/:contentId/content-json',
+    async (req, res, next) => {
+      const hostReq = req as HostRequest<{ contentId: string }>;
+      let slot: PublicationSlot | undefined;
+      let watch: ReturnType<typeof publicationExportSignal> | undefined;
+      try {
+        assertContentId(req.params.contentId);
+        const contentId = req.params.contentId;
+        const token = expectedSnapshotToken(req);
+        const revision = ifMatchRevision(req);
+        const base = req.get('x-expected-archive-fingerprint');
+        if (
+          token === undefined ||
+          revision === undefined ||
+          base === undefined
+        ) {
+          throw new HostError(
+            'The content JSON of a publication needs If-Match, ' +
+              'X-Source-Snapshot-Token and X-Expected-Archive-Fingerprint.',
+            428,
+            { code: 'publication-precondition-required' }
+          );
+        }
+        if (!fingerprintPattern.test(base)) {
+          throw new HostError('Invalid archive fingerprint.', 400, {
+            code: 'invalid-archive-fingerprint'
+          });
+        }
+        slot = takePublicationExportSlot(hostReq.tenant.distributorId);
+        watch = publicationExportSignal(res);
+        const { analysis, ...state } = await analyzePublication(
+          hostReq,
+          contentId,
+          watch.signal,
+          { revision, token }
+        );
+        if (analysis.sourceArchiveFingerprint !== base) {
+          throw new HostError(
+            'The book changed beyond its content: its files, media or ' +
+              'libraries differ from the published base. Publish the whole ' +
+              'package.',
+            409,
+            { code: 'archive-changed' }
+          );
+        }
+        if (analysis.contentJsonBytes > archiveReadPolicy.maxContentJsonBytes) {
+          throw new HostError(
+            `The content JSON is larger than the catalogue accepts ` +
+              `(${archiveReadPolicy.maxContentJsonBytes} bytes).`,
+            413,
+            { code: 'content-json-too-large' }
+          );
+        }
+        res.setHeader('X-Source-Snapshot-Token', state.snapshot.token);
+        res.setHeader('X-Content-Revision', state.revision);
+        res.setHeader(
+          'X-Source-Archive-Fingerprint',
+          analysis.sourceArchiveFingerprint
+        );
+        res.type('application/json').send(analysis.contentJson);
+      } catch (error) {
+        next(mapContentNotFound(cancellationOr(watch?.signal, error)));
+      } finally {
+        watch?.done();
+        slot?.release();
+      }
+    }
+  );
 
   root.delete(
     '/api/v1/content/:contentId',
@@ -1535,7 +2367,8 @@ export default function createHostApp(
   // the `operationId` and the new `revision` of contract version 3. Like a
   // generation, it gives a new book a book id, keeps the id of a stored book
   // and gives one to a stored book that has none, in its canonical form
-  // (book-id.ts); the answer carries the saved `bookId`.
+  // (book-id.ts); the answer carries the saved `bookId`. A new content must
+  // be a book, a stored one keeps its root or becomes one (root-library.ts).
   root.patch(
     '/api/v1/content/:contentId',
     tenantLock,
@@ -1563,7 +2396,12 @@ export default function createHostApp(
               hostReq.user,
               req.params.contentId,
               req.body,
-              { bookId: 'keep', keepStoredBookId: true, pasteSources }
+              {
+                bookId: 'keep',
+                keepStoredBookId: true,
+                pasteSources,
+                bookRoot: true
+              }
             )
         });
         res.json(result);

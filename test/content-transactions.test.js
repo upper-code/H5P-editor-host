@@ -1838,3 +1838,37 @@ test('the sweep repairs a tenant whose writer did not survive', async (t) => {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
 });
+
+test('inspect is told a replay only for a write that was already done, not for one the replay publishes', async (t) => {
+  const store = tenant(t);
+  store.publish('7', { text: 'old' }, null);
+  // A crash left a prepared, never published write behind.
+  const fingerprint = crypto
+    .createHash('sha256')
+    .update(JSON.stringify(['7', 'editor-save', 'body', undefined]))
+    .digest('hex');
+  store.record(
+    uuid(1),
+    done({ state: 'prepared', fingerprint, result: { contentId: '7' } }),
+    { id: '7', params: { text: 'staged' } }
+  );
+  const seen = [];
+  const replay = () =>
+    mutateContent({
+      root: store.content,
+      id: '7',
+      operationId: uuid(1),
+      fingerprint: 'body',
+      reason: 'editor-save',
+      save: async () => assert.fail('a replay must not save again'),
+      inspect: async (_result, { replayed }) => {
+        seen.push(replayed);
+        return { replayed };
+      }
+    });
+  // The replay publishes it: the content is that write's own state now.
+  assert.equal((await replay()).replayed, false);
+  // Once done, a replay only repeats its answer.
+  assert.equal((await replay()).replayed, true);
+  assert.deepEqual(seen, [false, true]);
+});

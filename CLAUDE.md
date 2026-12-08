@@ -52,7 +52,7 @@ needs Chromium once (`npx playwright install chromium`).
   patches kept in `assets/h5p/patches/`; provenance in `assets/h5p/NOTICE`.
 - `sources/` — CKEditor build inputs (corresponding source).
 - `scripts/` — provisioning, bundling, license inventory, asset fetch,
-  image-size patch, audit allowlist.
+  image-size patch, audit allowlist, the book-root migration.
 - `test/` — `node:test` suites (`helpers.js`, `host.js` = the app over a real
   socket, `fixtures/`), `test/browser/` — Playwright.
 - `.host-data/` (runtime data and provisioned libraries), `build/`, `dist/`
@@ -77,7 +77,8 @@ needs Chromium once (`npx playwright install chromium`).
   first; `docs/USAGE.md` must describe the result.
 - **Content writes** go through `mutateContent` (journalled, idempotent,
   under the exclusive content lock); multi-file reads take the shared
-  `withContentLock`. Never write tenant content directly.
+  `withContentLock`. Never write tenant content directly (the one exception,
+  the book-root migration, is in docs/DESIGN_DECISIONS.md).
 - **Errors** meant for the caller are `HostError` (`src/errors.ts`) with a
   status, plus a `code` when the embedder has to branch on it.
   `createErrorHandler` (`src/app.ts`) sends a 4xx message verbatim and masks

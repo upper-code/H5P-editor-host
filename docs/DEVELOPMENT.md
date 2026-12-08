@@ -9,6 +9,16 @@ contract and operations are in [USAGE.md](USAGE.md).
 - `npm test` compiles `src/` into `build/` and runs `test/*.test.js` with
   `node:test`. The tests `require('../build/src/…')`, so a single file run
   (`node --test test/<name>.test.js`) needs `npm run build` first.
+- `npm test` gives every test five minutes (`--test-timeout`;
+  `test:browser` has no such limit), so a wait that never ends fails that
+  test by name. It is a backstop only, and the run itself may still not
+  end: a test that timed out with its host still listening keeps its
+  file's process alive (in CI, until the job's timeout). A new test that
+  parks the host in a mocked step must therefore bound its own waits
+  (`within` in `test/publication-snapshot.test.js`) and let the step go in
+  a `finally`. Earlier tests of that file do not all do so: some wait for
+  the parked step or its answer without a bound, or let the step go
+  outside a `finally`, and have only `--test-timeout` behind them.
 - `test/host.js` starts the real Express app on a socket with stubbed
   tenants. Requests go through `http.request`, not `fetch`, because `fetch`
   normalizes `..` and `%2e%2e` away and several tests are about such paths.
@@ -96,6 +106,15 @@ updated, so a bump means deploying host and embedder together.
   `revision`/`code` (load failure) and `status`/`code` (refused save) fields
   of the editor's `error` DTO shipped this way. Document such a change in
   `docs/USAGE.md` all the same.
+- **Exception — the bump to 12** (stage H of the catalogue's storage plan,
+  R2 plan §12): the source snapshot, the `source-snapshot` route and the
+  streamed save answer are opt-in and additive, but the plan bumps host and
+  Shelf together (`EMBEDDING_CONTRACT_VERSION` with Shelf's
+  `H5P_HOST_CONTRACT_VERSION`) so that Shelf proves support before its
+  source save is switched on. A Shelf still at 11 refuses this host's
+  readiness and every journalled write, so `main` at 12 is not deployed to
+  a stand before the Shelf release that raises `H5P_HOST_CONTRACT_VERSION`
+  to 12; the two are deployed together.
 
 The player page's own channel (`web/player-bridge.js`,
 `source: 'h5p-player-host'`) is outside the numbered contract; see "The player
@@ -114,12 +133,18 @@ per-tenant `tenantLock` in `src/app.ts`, which shares one wait budget
 
 Reads that span several files take `withContentLock` in shared mode. The
 middleware in `src/app.ts` already holds that lock for `GET`/`HEAD` requests
-under `/api/v1/content/` and `/h5p/params/`, except the content `download`
-route. Do not acquire it again inside those handlers: a queued writer waits
-for the outer reader while the inner reader waits for that writer, causing
-a lock timeout (or an indefinite wait if timeouts are disabled). The
-`download` handler takes its own shared lock only while building the package
-and releases it before streaming the temporary file to the client.
+under `/api/v1/content/` and `/h5p/params/`, except the content `download`,
+`publication-preflight`, `content-json` and `source-snapshot` routes (each
+with or without a trailing slash). Do not acquire it again inside those handlers: a queued
+writer waits for the outer reader while the inner reader waits for that
+writer, causing a lock timeout (or an indefinite wait if timeouts are
+disabled). The `download` handler takes its own shared lock while building
+the package — until h5p-server's exporter has ended, also after a
+cancellation — and releases it before streaming the temporary file; the
+preflight, the content JSON and the source snapshot hold it only while they
+read the stored files. A mutation
+asked for its source snapshot (`X-Source-Snapshot: want`) reads it through
+`mutateContent`'s `inspect`, still under the mutation's exclusive lock.
 Single-file reads under `/h5p/…` and the editor page take no lock (an open
 descriptor survives the publication rename).
 

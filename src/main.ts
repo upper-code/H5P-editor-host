@@ -6,7 +6,8 @@ import {
   assertContentJournalConfig,
   startJournalJanitor
 } from './content-transactions';
-import envNumber, { envTimerMs } from './env';
+import envNumber, { envTimerMs, temporaryFileSweep } from './env';
+import { exportDirectoryOf } from './export-files';
 import { assertImageSizePatched } from './image-size-patch';
 import { assertProcessLockConfig } from './process-lock';
 import TenantManager from './tenant-manager';
@@ -29,22 +30,23 @@ async function main(): Promise<void> {
   // environment stops the start instead of failing one save hours later.
   assertContentJournalConfig();
   assertProcessLockConfig();
+  // Also refuses a temporary-file lifetime the janitor would expire a running
+  // publication export's package with (src/env.ts).
+  const temporaryFiles = temporaryFileSweep();
   const tenants = new TenantManager(appRoot, log);
   await tenants.initialize();
 
   // h5p-server expires temporary files only when something calls cleanUp();
   // nothing does, and an evicted tenant has no editor instance left to call it.
   // Sweeping the tenant tmp directories by age covers both cases.
-  const lifetimeMs = envNumber(
-    'H5P_HOST_TEMP_FILE_LIFETIME_MS',
-    120 * 60 * 1000
-  );
   const stopJanitor = startTemporaryFileJanitor({
     dataRoot: tenants.dataDirectory,
     tenantSubdirectory: 'tmp',
     extraDirectories: [tenants.uploadStagingDirectory],
-    maxAgeMs: lifetimeMs,
-    intervalMs: envTimerMs('H5P_HOST_TEMP_SWEEP_INTERVAL_MS', 15 * 60 * 1000),
+    // Exports create it once and expect to find it (src/export-files.ts).
+    keepDirectories: [exportDirectoryOf(tenants.uploadStagingDirectory)],
+    maxAgeMs: temporaryFiles.maxAgeMs,
+    intervalMs: temporaryFiles.intervalMs,
     log
   });
 

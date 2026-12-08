@@ -65,7 +65,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -78,6 +78,47 @@ import {
 } from './lib/libraries.mjs';
 
 const execFileAsync = promisify(execFile);
+
+// Libraries change only while the host is stopped: it never takes a lock on
+// them, and the source snapshot of a publication is the evidence of a changed
+// one (src/publication-snapshot.ts). On a stand whose host unit takes its
+// instance lock (`flock -n <file>`, docs/USAGE.md "Deployment notes"),
+// H5P_HOST_INSTANCE_LOCK names that file: the run then repeats itself under
+// `flock -n` on it, holding it to the end, and refuses while the host — or
+// another run — holds it. Unset, nothing is checked (development).
+const instanceLock = process.env.H5P_HOST_INSTANCE_LOCK;
+const LOCK_HELD = 'H5P_PROVISION_HOLDS_INSTANCE_LOCK';
+if (instanceLock && process.env[LOCK_HELD] !== instanceLock) {
+  const busy = 75;
+  const result = spawnSync(
+    'flock',
+    [
+      '-n',
+      '-E',
+      String(busy),
+      instanceLock,
+      process.execPath,
+      fileURLToPath(import.meta.url),
+      ...process.argv.slice(2)
+    ],
+    { stdio: 'inherit', env: { ...process.env, [LOCK_HELD]: instanceLock } }
+  );
+  if (result.error) {
+    console.error(
+      `Could not take the host's instance lock ${instanceLock} with flock: ` +
+        result.error.message
+    );
+    process.exit(1);
+  }
+  if (result.status === busy) {
+    console.error(
+      `The host (or another provisioning run) holds ${instanceLock}. Stop ` +
+        'the host before provisioning libraries.'
+    );
+    process.exit(1);
+  }
+  process.exit(result.status ?? 1);
+}
 
 const repoRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),

@@ -5,6 +5,8 @@
  * through `t.after`: a temp tree or an environment variable left behind is
  * invisible until it makes another test fail — or fills the disk.
  */
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const os = require('node:os');
@@ -78,7 +80,71 @@ function runScript(scriptPath, args = [], env = {}) {
   }).catch((error) => error);
 }
 
+/**
+ * A `.h5p` package read entry by entry with the ZIP reader under h5p-server:
+ * its archive fingerprint (src/archive-fingerprint.ts), the bytes of
+ * `content/content.json` and the entry names. The tests' own reader — the
+ * host never reads a package back: it derives the fingerprint and the
+ * content JSON of an export from the stored files, and these tests hold that
+ * model against real packages. It measures a package and applies none of a
+ * catalogue's limits (an `h5p.json` over 1 MiB is fingerprinted like any
+ * other); a file named twice is refused by the fingerprint itself.
+ */
+async function readPackage(file) {
+  // Compiled by `npm test` before any test file loads; required here so a
+  // test file that needs only the helpers above loads without the build.
+  const {
+    CONTENT_JSON_ENTRY,
+    FingerprintBuilder,
+    H5P_JSON_ENTRY
+  } = require('../build/src/archive-fingerprint');
+  require('../build/src/zip-stream-patch').default();
+  const yauzl = require(
+    path.dirname(
+      require.resolve('yauzl-promise/package.json', {
+        paths: [
+          path.dirname(
+            require.resolve('@lumieducation/h5p-server/package.json')
+          )
+        ]
+      })
+    )
+  );
+  const builder = new FingerprintBuilder();
+  const names = [];
+  let contentJson;
+  const zip = await yauzl.open(file);
+  try {
+    for (const entry of await zip.readEntries()) {
+      const name = entry.fileName;
+      if (name.endsWith('/')) continue;
+      names.push(name);
+      const chunks = [];
+      for await (const chunk of await entry.openReadStream()) {
+        chunks.push(chunk);
+      }
+      const bytes = Buffer.concat(chunks);
+      if (name === CONTENT_JSON_ENTRY) {
+        assert.equal(contentJson, undefined, 'content.json named twice');
+        contentJson = bytes;
+      } else if (name === H5P_JSON_ENTRY) {
+        builder.addH5pJson(bytes);
+      } else {
+        builder.add(
+          name,
+          bytes.length,
+          crypto.createHash('sha256').update(bytes).digest('hex')
+        );
+      }
+    }
+  } finally {
+    await zip.close();
+  }
+  return { fingerprint: builder.build(), contentJson, names: names.sort() };
+}
+
 module.exports = {
+  readPackage,
   repoRoot,
   runScript,
   script,

@@ -9,7 +9,7 @@ import { assertStoredBookSize } from './book-size';
 import { numericContentId } from './content-id';
 import syncDirectory, { syncTree } from './durable-write';
 import envNumber, { mutationWaitMs } from './env';
-import HostError, { ContentLockTimeout } from './errors';
+import HostError, { ContentLockTimeout, contentNotFound } from './errors';
 import acquireProcessLock, {
   HeldProcessLock,
   clearRecoveryRequired,
@@ -1222,6 +1222,13 @@ async function linkDirectory(from: string, to: string): Promise<void> {
   }
 }
 
+/**
+ * The answers `mutateContentUnlocked` repeated from a `done` record rather
+ * than by publishing a write: what `inspect` is told, since only a write
+ * published under this lock is known to have left the state it finds.
+ */
+const replayedResults = new WeakSet<MutationResult>();
+
 /** Call under the tenant request lock; the journal also recovers a crash during rename. */
 async function mutateContentUnlocked(options: {
   root: string;
@@ -1299,6 +1306,8 @@ async function mutateContentUnlocked(options: {
         { code: 'operation-id-reused' }
       );
     }
+    // Read before `publish`, which marks the record `done` as it completes.
+    const completedBefore = previous.state === 'done';
     // A replay of a key whose transaction never finished publishing has to
     // finish it before answering. One that is already `done` — including one
     // the embedder has acknowledged and this service has moved aside — has
@@ -1313,12 +1322,24 @@ async function mutateContentUnlocked(options: {
     ) {
       throw changedElsewhere();
     }
+    // A record published just now (it was still `prepared`) left the content
+    // exactly as this transaction staged it, as a fresh write does; only an
+    // answer repeated from a `done` record may lie behind later writes. A
+    // record whose result is not an object (a damaged journal) cannot be
+    // marked and is answered as before.
+    if (
+      completedBefore &&
+      previous.result !== null &&
+      typeof previous.result === 'object'
+    ) {
+      replayedResults.add(previous.result);
+    }
     return previous.result;
   }
   let baseRevision: string | undefined;
   if (options.id) {
     if (!(await exists(path.join(options.root, options.id)))) {
-      throw new HostError('Content not found.', 404);
+      throw contentNotFound();
     }
     baseRevision = await contentRevision(options.root, options.id);
     // An explicit empty condition cannot match a stored revision. Only an
@@ -1417,9 +1438,23 @@ function changedElsewhere(): HostError {
   );
 }
 
-export function mutateContent(
-  options: Parameters<typeof mutateContentUnlocked>[0] & { waitMs?: number }
-): Promise<MutationResult> {
+export function mutateContent<Extra extends object = object>(
+  options: Parameters<typeof mutateContentUnlocked>[0] & {
+    waitMs?: number;
+    /**
+     * Reads the state the mutation left while the exclusive content lock is
+     * still held, so nothing can change it in between; `replayed` says the
+     * answer is a recorded one, whose write may lie behind later ones. Its
+     * fields join the answer but are never recorded in the journal. It must
+     * not throw for anything but a programming error: the mutation is
+     * already published when it runs.
+     */
+    inspect?: (
+      result: MutationResult,
+      context: { replayed: boolean }
+    ) => Promise<Extra>;
+  }
+): Promise<MutationResult & Partial<Extra>> {
   // `waitMs` is what the HTTP-level per-tenant queue in `app.ts` had left of
   // its budget when it handed the request on; the content lock draws from the
   // same budget rather than starting a fresh one. A budget already spent is a
@@ -1428,7 +1463,18 @@ export function mutateContent(
   if (options.waitMs !== undefined && options.waitMs <= 0) {
     return Promise.reject(new ContentLockTimeout());
   }
-  return withContentLock(options.root, () => mutateContentUnlocked(options), {
-    waitMs: options.waitMs
-  });
+  const { inspect } = options;
+  return withContentLock(
+    options.root,
+    async (): Promise<MutationResult & Partial<Extra>> => {
+      const result = await mutateContentUnlocked(options);
+      // A copy: a replay answers the journal's own record object.
+      if (!inspect) return result as MutationResult & Partial<Extra>;
+      return {
+        ...result,
+        ...(await inspect(result, { replayed: replayedResults.has(result) }))
+      };
+    },
+    { waitMs: options.waitMs }
+  );
 }

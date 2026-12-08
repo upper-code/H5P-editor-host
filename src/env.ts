@@ -83,3 +83,88 @@ export function maxBookBytes(): number {
     integer: true
   });
 }
+
+/**
+ * How many publication exports (preflight, source snapshot, content JSON, an
+ * export pinned to a source snapshot) this process runs at once; a tenant
+ * gets one of them. Each reads a whole book, and the pinned export also
+ * holds its package in a temp file — hundreds of megabytes for a large book
+ * — and keeps its slot until its body has been read. The count bounds
+ * the disk, I/O and CPU a burst of publications can take; one over it is
+ * answered `503 editor-staging-busy` with `Retry-After` instead of queuing.
+ */
+export function publicationExportSlots(): number {
+  return envNumber('H5P_HOST_PUBLICATION_EXPORT_SLOTS', 2, {
+    min: 1,
+    max: 64,
+    integer: true
+  });
+}
+
+/**
+ * The free space a publication export that builds a package (the pinned
+ * download) must leave on the volume of the export directory
+ * (`<upload staging>/exports`, src/export-files.ts) beside an upper bound of
+ * its own package; one that does not fit is refused `503
+ * editor-staging-busy` before it writes anything. The volume is read once,
+ * then: what other exports are still writing is not counted. The
+ * editor service shares its disk with its content and, often, with the
+ * embedder and the catalogue, so a publication must not be what fills it.
+ * 0 disables the check.
+ */
+export function exportMinimumFreeBytes(): number {
+  return envNumber('H5P_HOST_EXPORT_MIN_FREE_BYTES', 1024 * 1024 * 1024, {
+    max: Number.MAX_SAFE_INTEGER,
+    integer: true
+  });
+}
+
+/**
+ * How long one publication export (preflight, source snapshot, content JSON,
+ * pinned download) may take to hash the snapshot and build its package, in
+ * ms; past it the export is told to stop (src/export-reads.ts) and, once it
+ * has, the answer is `503 publication-export-timeout`. The embedder's whole
+ * publication has its own deadline and sizes its waits on these routes from
+ * this value, which `/ready` reports; this one bounds when an abandoned
+ * export is told to stop. The answer, its content lock and its slot wait
+ * until it has stopped — on a volume that stops answering, until its I/O
+ * returns.
+ */
+export function publicationExportTimeoutMs(): number {
+  return envTimerMs('H5P_HOST_PUBLICATION_EXPORT_TIMEOUT_MS', 300_000, {
+    min: 1
+  });
+}
+
+/**
+ * When the temporary-file janitor (src/temp-storage.ts) removes a file — one
+ * not written to for `maxAgeMs` — and how often it looks, in ms. A zero in
+ * either turns the janitor off.
+ *
+ * The janitor also sweeps the export directory, by modification time, and an
+ * export that waits on a slow read writes nothing meanwhile. With a lifetime
+ * below the publication export timeout it could therefore remove the package
+ * of an export that is still running, which then answers `500` instead of the
+ * package. A publication export stops at its timeout, so a lifetime of at
+ * least that long cannot expire under one; a shorter one stops the start
+ * while the janitor runs. A plain download has no deadline of its own: the
+ * default lifetime of two hours is what covers it.
+ */
+export function temporaryFileSweep(): { maxAgeMs: number; intervalMs: number } {
+  const maxAgeMs = envNumber('H5P_HOST_TEMP_FILE_LIFETIME_MS', 120 * 60 * 1000);
+  const intervalMs = envTimerMs(
+    'H5P_HOST_TEMP_SWEEP_INTERVAL_MS',
+    15 * 60 * 1000
+  );
+  const exportTimeoutMs = publicationExportTimeoutMs();
+  if (maxAgeMs > 0 && intervalMs > 0 && maxAgeMs < exportTimeoutMs) {
+    throw new Error(
+      `H5P_HOST_TEMP_FILE_LIFETIME_MS (${maxAgeMs}) must be at least ` +
+        `H5P_HOST_PUBLICATION_EXPORT_TIMEOUT_MS (${exportTimeoutMs}): the ` +
+        'temporary-file janitor could remove the package of a publication ' +
+        'export that is still running. Raise the lifetime or lower the ' +
+        'timeout.'
+    );
+  }
+  return { maxAgeMs, intervalMs };
+}

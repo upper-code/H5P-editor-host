@@ -40,8 +40,9 @@ interface:
 
 - the H5P browser runtime is initialized by the editor page;
 - the iframe and Shelf (the parent page) exchange `postMessage` events
-  (`ready` / `changed` / `saving` / `saved` / `error` / `session-expired`,
-  and an inbound `save` and `session-renewed`; `changed` is posted once per dirty period when the editor holds unsaved
+  (`ready` / `changed` / `saving` / `save-progress` / `saved` / `error` /
+  `session-expired` — `save-progress` only while Shelf streams a save's
+  answer, "Source snapshot" below; and an inbound `save` and `session-renewed`; `changed` is posted once per dirty period when the editor holds unsaved
   input, so Shelf can warn before its page is left — it carries no content);
 - `ready` (`{ contentId, revision, bookId }`, see below) means the editor form
   itself is usable, not just that its runtime scripts loaded: the content-type
@@ -53,7 +54,16 @@ interface:
   the editor's own internal iframe loads) — so a caller must not assume
   `ready` is coming just because nothing failed yet. Such a load failure's
   `error` carries the `revision` the page read for stored content, so the
-  content can still be replaced by a version import conditioned on it;
+  content can still be replaced by a version import conditioned on it, and
+  — when the host refused the page's own request for the edit model (`GET
+/api/v1/content/:contentId/edit` answered with an error status) — that
+  answer's `status`, with its `code` when it had one
+  (`rootLibraryUnavailable`, `content-not-found`, …), so that refusal can be
+  told from other load failures; both are additive (no `contractVersion`
+  bump). A runtime script that fails after the edit model loaded, or a
+  content-type list or semantics load, carries no HTTP `status`/`code`: it
+  names at most its HTTP status or reason in the message (the page's own
+  codes, such as `library-missing` below, are another matter);
 - stored content that names a library version this host does not have
   installed (its main library or a nested one) opens no editor: `GET
 /api/v1/content/:contentId/edit` lists them as `missingLibraries` (`[{
@@ -140,6 +150,36 @@ library, upgrade, reason }]`, `upgrade` being the newest installed version
   before sending it (`getContent` in the vendored editor; the page has it
   run the same content upgrade as the notice), so declining keeps
   the older version's form until the save, not the older version;
+- the host creates books only: `VMB.InteractiveBook` is the one main
+  ("root") library a new content may have (`src/root-library.ts`).
+  `GET /api/v1/content/new/edit` opens new content on the newest installed
+  version (`h5p.library`, `Name major.minor`), whatever
+  `EDITOR_DEFAULT_LIBRARY` says (it is no longer read), and answers `503`
+  with `code: "rootLibraryUnavailable"` when none is installed — the page
+  shows that as a load failure, worded in its language, and its `error`
+  carries the `status` and `code` (above). The editor page hides the
+  choice of the main library: the content-type menu
+  (`select[name=h5peditor-library]`), its tutorial/example links (taken out
+  of the page) and its copy/paste buttons, which replace the whole content;
+  copy/paste of nested content stays. The menu's list
+  (`GET /h5p/ajax?action=libraries`) is unchanged, as it drives the
+  editor's save-time upgrade. `PATCH /api/v1/content/new` and
+  `POST /api/v1/generated-content` refuse a body whose `library` is not
+  `VMB.InteractiveBook <major>.<minor>` with `422` and `code:
+"rootLibraryNotAllowed"`; a save of stored content accepts the book or
+  the root it is stored with (the machine name of its `h5p.json`
+  `mainLibrary`, read under the save's content lock), so content stored on
+  another root before the rule — a stock `H5P.InteractiveBook` — opens,
+  upgrades and saves as before and may move to the book, never to a third
+  library. A refusal writes nothing and keeps no receipt, so the same
+  `Idempotency-Key` can retry. The import routes are not restricted: Shelf
+  converts an author's stock book before importing it and imports its
+  catalogue preview copies as published. The two codes are the ones Shelf
+  uses for the same refusals, which it words for the author. None of this
+  bumped `contractVersion`: Shelf at 12 refuses the same roots itself (since
+  its release with the rule) and works with the page with or without the
+  menu; an older Shelf at 12 that still creates other roots gets these
+  refusals;
 - Shelf authenticates each proxied request with an `X-Distributor-Id`
   tenant header and the shared `X-H5P-Host-Secret`. The proxy sets both
   itself and never forwards a value the browser sent under either name: the
@@ -177,7 +217,8 @@ library, upgrade, reason }]`, `upgrade` being the newest installed version
   included. A package the editor's "Upload" tab loads into a form is judged when
   that form is saved, like any editor save. Deploy Host and Shelf together at version 11;
 - `GET /ready` reports `contractVersion` (the number of this save-body /
-  DTO / header / route contract, currently **11**) so a Shelf built against
+  DTO / header / route contract, currently **12** — "Source snapshot" below
+  for what 12 added; deploy Host and Shelf together at 12) so a Shelf built against
   another version can refuse to go live instead of failing on the first save,
   and `bundle` — the version and checksum of the library bundle the runtime
   directory was provisioned from (`null` for a plain-directory install);
@@ -207,6 +248,19 @@ library, upgrade, reason }]`, `upgrade` being the newest installed version
   Deploy Host and Shelf together at version 8. Creating new content has no prior
   revision to compare; idempotent replays still return the recorded result of
   an already completed operation;
+- `DELETE /api/v1/content/:contentId` deletes a content, as a mutation like
+  a save (`Idempotency-Key`, `If-Match`). Shelf settles a deletion by two
+  parts of the answer — whether to close the book's source in the catalogue
+  and to return the quota — so they are contract and change only together
+  with Shelf: a deletion made answers a JSON object with a numeric
+  `removedBytes` (the size of what was deleted, `0` or more), which a replay
+  of its `Idempotency-Key` repeats; an id the host does not hold answers
+  `404` with `code` `content-not-found` (and `error` `Content not found.`),
+  which Shelf takes for a deletion already made — it branches on the `code`,
+  not on the text. Every content route answers an id the tenant does not
+  hold this way. A path that is no route of the host answers `404` with
+  `error` `Not found.` and no `code`, which Shelf does not take for one: the
+  code must stay off that answer;
 - `GET /api/v1/contents` lists the tenant's content, newest first, as
   `{ content: [{ id, title, mainLibrary, bookId, updatedAt }] }`: `bookId` is
   the book id in `h5p.json`'s `authorComments` ("Book id" below), `null` when
@@ -324,7 +378,12 @@ media-missing`) and drops the files the upgraded parameters no longer
   request or an unreadable `2xx` carries the `message` alone, and a load
   failure keeps its `revision`/`code` as described above. A save held for a
   lapsed session before anything was sent (below) carries `status: 401`
-  without an answer of the host's to it;
+  without an answer of the host's to it. A refusal that named when to try
+  again (`Retry-After` in seconds, or a streamed `retryAfterSeconds`) also
+  carries `retryAfterSeconds`; and the error of a streamed save that the
+  embedder reports stored without its answer carries `localSaved: true` and,
+  as its `code`, the embedder's code for the book's source, not a host code
+  ("Source snapshot" below) — all additive;
 - a Shelf that serves the host on an origin of its own may authorize the
   frame with a session of its own, which its proxy answers with `401` once it
   has lapsed or lost to another tab's cookie. On a `401` to any request of the
@@ -493,6 +552,413 @@ The id is drawn inside the content transaction, so a replay of the same
 Author comments too long to hold the id as well (h5p-server allows 5000
 characters) refuse the write with `422 author-comments-too-long` and store
 nothing, so a book never loses its id to a save.
+
+### Publication snapshot
+
+Shelf publishes a book to its catalogue by sending the host's export on. The
+`revision` (`h5p.json` and `content.json`) does not cover the media or the
+library files the export packs, so a publication pins its export to a
+**source snapshot token** instead, and the catalogue's split publication
+protocol carries that token. These routes are additive: an embedder that
+does not call them publishes through the plain download as before, and
+`/ready` names them in `publication` (`{ snapshotPolicyVersion: 2,
+fingerprintPolicyVersion: 2, archiveReadPolicyVersion: 1, exportTimeoutMs }`);
+a host without that field has none of them. A `404` from one of the routes
+means unknown content (`code` `content-not-found`), not a host without
+them. Shelf publishes through these routes always — it has no other way of
+publishing — and reads from `/ready` only `exportTimeoutMs` and
+`contractVersion` for it; it does not compare the policy versions, which
+the host keeps reporting. They do not change
+`contractVersion`, and none of them, nor `X-Source-Snapshot-Token` or
+`X-Expected-Archive-Fingerprint`, belongs on the embedder's browser-facing
+proxy: the embedder's server calls them with its own credentials.
+
+- `GET /api/v1/content/:contentId/publication-preflight` describes the
+  export a publication would send without building it. Optional `If-Match`
+  (the revision; `412 ContentRevisionMismatch` when it no longer holds).
+  Answers `{ contentId, revision, bookId, sourceSnapshotToken,
+snapshotPolicyVersion, libraryManifestHash, sourceArchiveFingerprint,
+fingerprintPolicyVersion, fingerprintStable, exportSizeBound, entryCount,
+inflatedBytes, contentJsonBytes, rootVmbExam, archiveReadPolicy: { version,
+exceededLimits } }`:
+  - `sourceSnapshotToken` (`sst2:` + 64 hex digits) hashes `h5p.json`,
+    `content.json`, every file h5p-server's content storage lists for the
+    content and every file of every library the export packs (the tree under
+    `h5p.json`'s preloaded, editor and dynamic dependencies, as h5p-server's
+    exporter chooses it), by path, size and SHA-256, and the versions of this
+    host and of h5p-server — taken under the shared content lock, as the
+    export is. Timestamps do not count; a replaced image under the same
+    parameters, a library file with other bytes or an upgraded host does.
+    `libraryManifestHash` is the library files alone;
+  - `sourceArchiveFingerprint` (`fp2:` + 64 hex digits) is the catalogue's
+    archive fingerprint of the package the export writes
+    (`src/archive-fingerprint.ts`, pinned by
+    `test/fixtures/h5p-json-canonical-fixture.json`, a verbatim copy of the
+    catalogue's), derived from the snapshot's hashes and the `h5p.json` the
+    exporter writes (`JSON.stringify` of the stored one, as h5p-server parses
+    it): equal to the catalogue's current base means the publication can be a
+    patch, different means a new minor. The catalogue computes its own and
+    decides. Policy 2 removes `@version=...;` markers from the direct root
+    `changes[].log` strings as well as complete export-only entries; author
+    text and other fields still count. It must be deployed with a catalogue
+    and Shelf that both speak policy 2. A policy-1 base is not reused under
+    policy 2: its next publication is full and starts a new minor.
+    `fingerprintStable: false` (with a `null` fingerprint) means the
+    export renames a file of the snapshot — h5p-server gives a content path of
+    255 characters or more that the parameters reference a new name with 8
+    random characters on every export —: propose a minor; a content-only
+    publication of the book is not possible;
+  - `exportSizeBound` is an upper bound of the package's size (the exact size
+    is the pinned download's `Content-Length`); `entryCount`,
+    `inflatedBytes` and `contentJsonBytes` are the package's, and the limits
+    below are judged by its names — renamed files included, renamed the way
+    the export renames them; `rootVmbExam` whether the
+    parameters have a root `vmbExam` — an encrypted exam copied from a
+    published book, which the catalogue refuses to publish;
+    `archiveReadPolicy.exceededLimits` the catalogue `ArchiveReadPolicy`
+    limits the package already exceeds (advisory, raw archives not unpacked);
+  - `422 publication-package-invalid`: the catalogue would refuse the
+    package while fingerprinting it (an exported `h5p.json` it cannot read —
+    an unpaired surrogate escape, nesting deeper than 256 levels —, over
+    1 MiB, a file named twice), h5p-server
+    cannot read the stored `h5p.json` or `content.json` at all (not JSON, or
+    behind a byte order mark), the stored `h5p.json` is not one h5p-server's
+    exporter can work with (not an object, a dependency list that is not a
+    list of library names, a main library missing from
+    `preloadedDependencies`), or a file name has a backslash (h5p-server's
+    ZIP writer would turn it into a `/`, another file than the snapshot
+    names);
+  - `422 library-missing`: the main library or a library nested in the
+    parameters is not installed (h5p-server's exporter cannot read its
+    semantics); the message names them.
+- `GET /api/v1/content/:contentId/download` with `X-Source-Snapshot-Token`
+  is the export of that snapshot: it needs `If-Match` too (`428
+publication-precondition-required` otherwise), refuses a malformed token —
+  a policy-1 `sst1:` token included — with `400 invalid-snapshot-token`, a
+  stale revision with `412 ContentRevisionMismatch`, a changed snapshot with
+  `412 SourceSnapshotMismatch` and the preflight's `422` cases, all before
+  anything is exported, and answers the package with `Content-Length`,
+  `X-Source-Snapshot-Token` and `X-Content-Revision` of what it exported.
+  Without the header the download is unchanged.
+- `GET /api/v1/content/:contentId/content-json` answers the
+  `content/content.json` that export writes (`application/json`, with
+  `X-Source-Snapshot-Token`, `X-Content-Revision` and
+  `X-Source-Archive-Fingerprint`), for a publication of the content alone:
+  the embedder sends it on to the catalogue's content-only publication
+  (`POST /api/VmBooks/{id}/publish-content`). Like the preflight it builds
+  no package: under the shared content lock it hashes the files the export
+  would pack, derives the export's fingerprint from them, and answers the
+  stored parameters as h5p-server's exporter writes them (`JSON.stringify`
+  of the parsed file) — byte for byte the entry of the pinned download of
+  the same snapshot, which `test/publication-snapshot.test.js` holds against
+  the real exporter. It needs `If-Match`,
+  `X-Source-Snapshot-Token` and `X-Expected-Archive-Fingerprint` (the base
+  the caller expects — the value the catalogue reported for its current
+  publication; the host cannot know what the catalogue holds, and the
+  catalogue checks the base again; `428` without any of them,
+  `400 invalid-archive-fingerprint` for a malformed one — a fingerprint of
+  another policy included, a well-formed policy-1 `fp1:` one too), refuses
+  a changed snapshot as the download does, a package whose fingerprint is
+  not the expected base — or that has none, `fingerprintStable: false` —
+  with `409 archive-changed` (publish the whole package) and a
+  `content.json` over 20 MiB with `413 content-json-too-large`; the
+  preflight's `422` cases are its own too. The embedder plans a content-only
+  publication, and calls this route, only when the catalogue's base has the
+  fingerprint and the fingerprint policy of the preflight
+  (`fingerprintPolicyVersion`); a base of another policy — a book last
+  published under policy 1 — goes out as a whole package in a new minor,
+  as the preflight's note on policy 2 says. On `409 archive-changed` it
+  ends the attempt and asks the author for a minor version.
+
+All three — and the source snapshot route of the next section — are admitted
+within `H5P_HOST_PUBLICATION_EXPORT_SLOTS` (default 2) for the process and one
+per tenant (`503 editor-staging-busy`, `Retry-After: 30`). Only the pinned
+download builds a package: into a
+private temp file in the export directory
+(`<H5P_HOST_UPLOAD_TMP_DIR>/exports`, `h5p-publication-<pid>-<run>-<uuid>.h5p`;
+a start removes those of a process that is gone, a container's earlier run
+under the same pid included). Before it writes — after the snapshot has been
+hashed and the pins checked, so a `412` or `422` of the same request, or its
+deadline, answers first — it reads the free space of that volume once and
+refuses when an upper bound of the package (the snapshot's bytes plus ZIP
+overhead) would leave less than `H5P_HOST_EXPORT_MIN_FREE_BYTES` (default
+1 GiB) free (`503 editor-staging-busy`, `Retry-After: 120`; a full volume or
+quota met while writing answers the same). Packages other exports are still
+writing are not counted: the slots bound how many there are, so size the
+setting for what the volume's other users need plus
+(`H5P_HOST_PUBLICATION_EXPORT_SLOTS` − 1) packages of the largest book,
+libraries included — exports admitted together may each count the same free
+space. A pinned download keeps its slot and its temp file until its body has been read — the
+embedder reads it while it uploads it on, so the slot is taken for the whole
+upload; an embedder that gives up closes the connection, which frees them.
+
+What the embedder does with these routes in one publication — all of it
+inside one browser request:
+
+- **Budget.** The reverse proxy in front of the embedder bounds the pause
+  between reads from it (630 s on the reference stands), and the embedder
+  sends the browser nothing while it waits; the catalogue gives
+  `POST /api/VmBooks/{id}/publish` up to its `PublishDeadlineSeconds` (540 s)
+  from the start of that request, body read included; the preflight and the
+  pinned download each take up to `exportTimeoutMs`, and the pinned download
+  sends nothing before its package is built. Together they can exceed the
+  proxy's pause, so the embedder either keeps one deadline for the attempt
+  from the start of the browser request, with a margin under that pause, and
+  gives every step at most what remains of it (cutting its `POST` at the
+  deadline is a client cancellation for the catalogue; an outcome left
+  unknown is read back, never assumed), or streams progress to the browser —
+  a line at least every 15 s, `X-Accel-Buffering: no` — so the proxy bounds
+  pauses only. Its wait on the preflight and the pinned download is at least
+  `exportTimeoutMs` plus a margin up to the response headers (its ordinary
+  host timeout is too short), within what remains of the attempt. Before it
+  starts the upload it checks that what remains covers the upload of
+  `Content-Length` bytes and the catalogue's commit; if not, it answers
+  `503` itself before sending anything — the catalogue then counts no
+  attempt — and closes the pinned download.
+- **Before the upload** it refuses a preflight with `rootVmbExam: true` (the
+  catalogue refuses such a package) or with non-empty `exceededLimits`, and
+  maps `422 library-missing` and `422 publication-package-invalid` to a
+  message for the author.
+- **Size.** It sends the pinned download's `Content-Length` on as the
+  upload's own (not chunked), so the catalogue's size limit answers `413
+publicationPackageTooLarge` (with `limitBytes`) before it reads the body;
+  `exportSizeBound` at or below that limit proves the package fits, above it
+  proves nothing.
+- **Version.** It proposes a patch only when the catalogue's current
+  publication is split (`split-gzip-v1`) with the same fingerprint and
+  fingerprint policy as the preflight (`fingerprintStable: true`), and
+  neither the current nor the new publication has an exam
+  (`rootVmbExam: false`); otherwise a minor. Without a current publication
+  it proposes the requested version. The catalogue decides in every case
+  and never raises a version itself: one it does not accept is refused with
+  `409 archiveVersionIncreaseRequired` and `data.currentVersion`.
+- **Slots.** It closes the pinned download as soon as the attempt ends
+  early, which gives the host's slot back.
+
+A client that hangs up and `H5P_HOST_PUBLICATION_EXPORT_TIMEOUT_MS` (default
+300 s, reported as `publication.exportTimeoutMs`; `503
+publication-export-timeout`) stop the hashing and the export, also within a
+file. h5p-server's exporter cannot be stopped from outside, so the host
+closes every file the export has opened and refuses the ones it asks for
+next, which ends it promptly. The request is answered once that work has
+ended, and the shared content lock and the slot are given back with the
+answer — a save of the tenant meanwhile waits for the exporter rather than
+replacing files it is still opening. Local IO that does not return (a
+volume that stopped answering) is not cut short: the answer, the lock and
+the slot wait for it, so there the embedder's own wait is what ends its
+request, and the tenant's slot stays taken until the volume answers or the
+host is restarted. The host logs the passed deadline at `error` when it
+passes ("Publication export passed its deadline; its answer waits for its
+work to stop"), so such a request shows without its answer. A file that
+fails to read (a disk error) fails the export with a `500`, also in a plain
+download, instead of the process. The plain download takes no slot and
+checks no free space.
+
+The temporary-file janitor sweeps the export directory too, by modification
+time, and an export that waits on a slow read writes nothing meanwhile. Keep
+`H5P_HOST_TEMP_FILE_LIFETIME_MS` (default 2 h) at or above
+`H5P_HOST_PUBLICATION_EXPORT_TIMEOUT_MS`: a lower lifetime could remove the
+package of an export that is still running (a `500` instead of the package),
+so the host refuses to start with one while the janitor runs.
+
+The host holds no lock of the user's: Shelf serializes its user's save and
+publish, keeps the preflight's token and revision for that one attempt, and
+on a `412` or a lost answer reads the state again and starts a new attempt.
+Libraries change only while the host is stopped (`provision:libraries`, which
+takes the host's instance lock — "Deployment notes"), so the token is the
+evidence of a changed one; nothing is locked for them.
+
+### Source snapshot
+
+Stage H of the catalogue's storage plan keeps every book's source — the
+whole `.h5p` with its content, media and libraries, unpublished edits
+included — in a storage of the catalogue's, sent there synchronously by
+each save. The division of work:
+
+- **Shelf** holds its user's lock for the whole save, asks the host for the
+  mutation's source snapshot, takes the pinned download of it into its own
+  bounded temp file, measures size, MD5 and SHA-256, sends it to the
+  catalogue with the catalogue's expected source state, and streams the
+  save's progress to the editor page; with its flag off
+  (`EDITOR_SOURCE_R2_ENABLED=false`, the default) it saves exactly as
+  before.
+- **The catalogue** writes the object, checks what it received against what
+  Shelf declared, and records it as the book's current source under its own
+  compare-and-swap state token.
+- **The host** writes, as always, only the working copy: it answers the
+  snapshot of the state a mutation left, exports exactly that state, and
+  reads a streamed save answer in the editor page. It has no setting of its
+  own for this: an embedder that does not ask gets every answer as before,
+  and it never deletes or replaces a working copy because a source was or
+  was not stored elsewhere.
+
+What the host offers (contract version 12, `/ready`'s `source`: `{
+snapshotPolicyVersion: 2, libraryManifestVersion: 2, saveStreamVersion: 1,
+snapshotTimeoutMs }`):
+
+- **A mutation's snapshot.** `PATCH /api/v1/content/:contentId`,
+  `POST /api/v1/generated-content`, both import routes and
+  `POST /api/v1/content/:contentId/book-id` sent with
+  `X-Source-Snapshot: want` (any other value: `400
+invalid-source-snapshot-request`, nothing written) answer, besides their
+  usual fields, `sourceSnapshot`: `{ contentId, revision, bookId, title,
+mainLibrary, contentBytes, sourceSnapshotToken, snapshotPolicyVersion,
+libraryManifestHash, libraryManifestVersion, exportSizeBound }` — taken
+  right after the write was published, under the mutation's own exclusive
+  content lock, so nothing can change the content in between.
+  `contentBytes` is the content directory as `savedBytes` measures it;
+  `bookId` is `null` for a missing or invalid id (such a book has no key in
+  the catalogue's source storage); `exportSizeBound` is an upper bound of the
+  pinned download, whose `Content-Length` is the exact size. The write is
+  already stored when the snapshot is taken, so a snapshot that cannot be
+  taken never fails the answer: `sourceSnapshot` is then `null` and
+  `sourceSnapshotError` `{ code, message, retryAfterSeconds? }` says why —
+  `library-missing`, `publication-package-invalid` (the cases of
+  "Publication snapshot"), `publication-export-timeout` (past
+  `snapshotTimeoutMs`, the `H5P_HOST_PUBLICATION_EXPORT_TIMEOUT_MS`),
+  `source-snapshot-replayed` (below) or `source-snapshot-failed`. The header
+  is not part of the operation: a replayed key answers the recorded write
+  whether or not it is sent, and a replay of a completed write never answers
+  a snapshot — with the header it is `null` with `source-snapshot-replayed`,
+  without it absent. That holds after a crash too: the journal's recovery
+  publishes an interrupted write before any request runs, so its replay
+  finds it completed; only a write still unpublished when the replay itself
+  reaches it (no recovery ran in between) answers its snapshot as a fresh
+  one does. `GET /api/v1/operations/:id` answers the recorded write without
+  either field: a non-deletion answer that has no `sourceSnapshot` field
+  counts as `source-snapshot-replayed`.
+  The content may since hold a later write's media under the same revision
+  (the revision covers the two JSON files only), so the embedder takes the
+  current snapshot (below) as a step of its own instead of passing it off as
+  the replayed write's. A deletion answers neither field.
+- **The current snapshot.** `GET /api/v1/content/:contentId/source-snapshot`
+  (optional `If-Match`, `412 ContentRevisionMismatch` when it no longer
+  holds) answers the fields above for the stored content,
+  under the shared content lock, within a publication slot (`503
+editor-staging-busy`, `Retry-After: 30`). Its other refusals: `400` for
+  an invalid content id; `404` for unknown content; `422 publication-package-invalid` for stored JSON that
+  does not parse, an `h5p.json` that is not an object, whose dependency
+  lists are not lists of libraries or that does not list its main library
+  among them, or a file name with a backslash; `422
+library-missing`; `503 publication-export-timeout`; `503 content-locked`
+  past `H5P_HOST_MUTATION_WAIT_MS`. Unlike the preflight it does not analyse
+  the package (no fingerprint, no catalogue limits, no `h5p.json` size or
+  depth check): the pinned download and the catalogue judge that. It builds
+  no package. A source save that follows no
+  mutation of its own pins its export to it, and comparing its token with
+  the one the catalogue stored tells whether the working copy is the stored
+  source. The token also covers the versions of the host and of h5p-server
+  and the library bytes, so after a host release or a library provisioning
+  it differs from a stored source's although the book did not change. The
+  `revision` narrows it down but cannot settle it: another revision means the
+  book's JSON changed since; the same revision with another token means
+  another host or library version stored it — or a media file was replaced,
+  which the revision does not see. The two cannot be told apart from here
+  (an equal `libraryManifestHash` rules the libraries out), so sending the
+  source again is the one remedy for both.
+- **The export.** The pinned download of "Publication snapshot" (`If-Match`
+  = the snapshot's `revision`, `X-Source-Snapshot-Token` = its token) is the
+  source package: built whole before its first byte, `Content-Length`
+  exact, `412 SourceSnapshotMismatch` when anything the token covers has
+  changed since — another administrator's media, an upgraded library or
+  host. Its slot and temp file are held until its body has been read.
+
+The header and the route belong to the embedder's server, like the
+publication routes: its proxy sets `X-Source-Snapshot` itself and never
+forwards a value the browser sent, keeps `source-snapshot` off its
+browser-facing route set, and shows the browser no token.
+
+The snapshot is the whole book and its libraries read and hashed under the
+tenant's **exclusive** content lock: a large book makes the save that asks
+for it that much slower, and the tenant's other writes and multi-file reads
+wait meanwhile (`503 content-locked` past `H5P_HOST_MUTATION_WAIT_MS`). Only
+an embedder that sends the source on asks for it. `snapshotTimeoutMs` is a
+cancellation budget: it stops the hashing between files and within one and
+answers the write without its snapshot, but a read of a stored file that
+never returns (a volume that stopped answering) is not cut short — the
+write before it waits on such reads too. The mutation's snapshot takes no
+publication slot: it writes nothing to disk and is serialized per tenant by
+the mutation's own lock, and a slot (one per tenant) would refuse a save
+while the tenant's pinned download is still being read.
+
+**The streamed save answer.** The editor page sends its save
+(`PATCH …/content/:contentId`) through Shelf, and Shelf may answer it with a
+progress stream instead of the host's JSON: `200`, `Content-Type:
+application/x-ndjson`, one JSON object per line (Shelf also sends
+`X-Accel-Buffering: no` and a line at least every 30 s, so the reverse proxy
+passes the lines on and bounds only the pauses between them). Refusals
+before the stream starts stay ordinary statuses with a JSON body. The lines:
+
+- `{ "type": "progress", "phase"?, "bytes"?, "totalBytes"? }` — posted to
+  the parent as `save-progress` with those fields;
+- `{ "type": "saved", "save": <the host's save answer> }` — once the write
+  is stored in the host; the book's source may still fail after it;
+- the final line, one of
+  - `{ "type": "success", "save": <the host's save answer>, "source": {…} }`
+    — the source is stored in the catalogue;
+  - `{ "type": "error", "code", "message", "status"?, "localSaved",
+"save"?, "retryAfterSeconds"?, "data"? }` — `localSaved: true` with
+    `save` when the write itself was stored (only the source failed),
+    `false` when it was not (then `status` is the HTTP status the refusal
+    would have had; none counts as `502`).
+
+The page treats a stored write as saved whatever became of the source: it
+adopts the answer's `revision`, settles the operation and posts `saved` with
+the usual fields plus `sourceSave` — `{ outcome: "stored", …the success's
+source }`, `{ outcome: "failed", code?, message?, retryAfterSeconds?,
+data? }` for an `error` with `localSaved: true` (or after a `saved` line), or
+`{ outcome: "unknown" }` when the stream broke off after a `saved` line.
+(`source` itself names the page on every message, hence the other name.) An
+`error` without `localSaved` is a refused save, posted as `error` with its
+`status` and `code` and handled as a JSON refusal of that status is: a
+verdict drops the operation, a `5xx` keeps it for the next save to replay.
+A stream that ends or breaks off before a final line and without a `saved`
+line is an unknown outcome, like a lost answer: `error` without a status,
+and the next save sends the operation again under its key, which the
+journal answers if it was written. So is a final `error` with `localSaved:
+true` that carries no `save` (and no `saved` line came): the write is
+stored but its answer is missing, so the page posts `error` with
+`localSaved: true`, the embedder's `code` and no status, and keeps the
+operation for the next save to recover.
+
+An operation that already went out once and is still unsettled (its answer
+was lost, its stream broke off) is not dropped by a refusal the embedder
+makes before the host sees the request — its own state, not a verdict on
+the body: the codes `storageOperationInProgress` (its user lock is still
+held, possibly by that very request), `storageBusy`, `editorStagingBusy`,
+`quota-busy`, `quota-backlog` and `editorBookIdConflict`, and any `4xx` with
+`Retry-After` (JSON) or `retryAfterSeconds` (a streamed `error`). The page
+shows the refusal and the next save replays the operation under its key and
+`If-Match` again; dropping it would send the next save with the old
+`If-Match` over a write the first send may have stored (`409`). An embedder's
+refusal of a save that is not a verdict on its body therefore carries one of
+those codes or `Retry-After`, never a host code. `editorBookIdConflict` is a
+binding conflict, not a passing state: the operation is kept until the
+author resolves it (a new book id), and later saves wait for it meanwhile —
+a newer body would be refused the same way, the embedder checking the
+stored id, not the body.
+
+Separately, a `4xx` whose body could not be read or parsed (a proxy's page,
+an answer cut off) has no known code, so the page cannot tell an
+embedder's refusal from the host's verdict: it keeps such an operation once,
+and takes a second such refusal of the same operation for a verdict, so a
+refusal that never passes cannot hold every later save back. Only a refusal
+kept for its unreadable body alone counts: a `5xx`, a `401` or a refusal
+with `Retry-After` keeps the operation as above, whatever its body.
+
+The embedder's codes, `Retry-After` and an unreadable body keep only an
+operation that went out before. A `4xx` other than `401`, `403`, `408` and
+`429` to a first send is a verdict whatever it carries — it means the send
+was not stored — so the operation is dropped as before and the next save
+starts afresh. `401`, `403`, `408` and `429` (with or without
+`Retry-After`) keep the operation on a first send as on any later one: the
+next save — or, for a `401`, the session's renewal — sends the same body
+again under the same key. So do a `5xx`, whichever send it answers, and a
+send that got no answer (a network failure, the page's deadline).
+
+A JSON answer is read exactly as before, and its `saved` has no
+`sourceSave`. The page's own deadline for the save is `saveTimeoutMs` (at
+most 30 minutes), which an embedder that streams sizes for its whole save.
 
 ### The player preview page
 
@@ -963,6 +1429,13 @@ check. Configure the embedder's proxy body limits for the intended uploads.
 The media preflight route and edit-model fields are additive and do not
 change the embedding contract version.
 
+Temporary files expire `H5P_HOST_TEMP_FILE_LIFETIME_MS` (default 2 h) after
+their last write; a janitor looks for them every
+`H5P_HOST_TEMP_SWEEP_INTERVAL_MS` (default 15 min), and `0` in either turns
+it off. The lifetime must be at least
+`H5P_HOST_PUBLICATION_EXPORT_TIMEOUT_MS` while the janitor runs, or the host
+does not start (see "Publication snapshot").
+
 Temporary uploads expire even while an editor tab is open. A save that loses
 a referenced local media file (expiry or a copy failure) answers 422 with
 `media-missing` and publishes no changes. Re-upload the file and retry; media
@@ -974,6 +1447,20 @@ remove an item from the list. Export through
 disabled because it cannot build a consistent snapshot under that lock.
 
 ## Deployment notes
+
+Run one host process per data directory. On a stand that publishes books to
+a catalogue the systemd unit takes the instance lock itself —
+`ExecStart=/usr/bin/flock -n /run/h5p-editor-host/instance.lock <command>` —
+so a second instance does not start and the operator's maintenance wrapper
+can prove the service stopped by taking the same lock. Set
+`H5P_HOST_INSTANCE_LOCK` to that file for `npm run provision:libraries` as
+well: it then takes the lock for its whole run and refuses while the host
+holds it (libraries change only with the host stopped). The host keeps no
+user lock files of its own; there is nothing of that kind to clean up at
+start. Its export temp files live in `<H5P_HOST_UPLOAD_TMP_DIR>/exports`
+(by default inside the data directory), never in the shared OS temp
+directory, so an upload staging directory must not be shared between
+instances either.
 
 The host is not intended to be exposed directly to the internet. Put it behind
 an authenticated reverse proxy (Shelf), and give the proxy its own request-body
@@ -996,6 +1483,100 @@ failed was a different one. If recovery still fails, queued work is refused
 until it can succeed. User-supplied files have a sandbox CSP, including partial responses;
 HTML and other documents are downloads, and the temporary upload API rejects
 HTML and scripts. SVG can still be used as an image.
+
+### Migrating stored books to the book root
+
+Content stored on the stock `H5P.InteractiveBook` before the book root rule
+keeps that root (see "the host creates books only" above). `npm run
+migrate:root-to-vmb` (`scripts/migrate-root-to-vmb.mjs`, the work in
+`src/root-migration.ts`) moves such books to `VMB.InteractiveBook` in place,
+the way Shelf converts a stock package it imports:
+
+- `h5p.json`: `mainLibrary` becomes `VMB.InteractiveBook`; the
+  `preloadedDependencies` entries of both pairs (`H5P.InteractiveBook`,
+  `H5P.Column`, `VMB.InteractiveBook`, `VMB.Column`, any version) give way
+  to one entry of the newest installed `VMB.InteractiveBook` and one of the
+  newest installed `VMB.Column` that book's chapter field (`chapters`)
+  accepts; every other field and entry stays;
+- `content.json`: every chapter on `H5P.Column` or another `VMB.Column`
+  (named `Name 1.2` or `Name-1.2`) moves to that column; nested content is left as it is (a content type the
+  column does not accept shows up as the editor's upgrade dialog when the
+  book is opened).
+
+A book is a candidate when its `h5p.json` names `H5P.InteractiveBook`, so a
+converted book is never touched again: a second run finds nothing to do.
+Without that pair installed the command stops before anything is written,
+its backup directory included.
+
+**Shelf's preview copies.** The host cannot tell a catalogue preview copy
+from a book: Shelf keeps their ids in its own data
+(`<Shelf tenants>/<tenant>/preview-slots.json`). With
+`--shelf-tenants-dir <dir>` the command reads them and leaves those copies
+as published (`skipped-preview` in the journal; Shelf replaces a copy when
+the published file changes); a journal it cannot read, or that is not of
+the shape Shelf writes, stops the run before any book. `--apply` requires
+either that or `--include-previews`, which converts them like any book.
+
+**Safety.**
+
+- A dry run is the default: it lists the books it would convert and writes
+  nothing. Writing needs `--apply` and a new `--backup-dir`, into which the
+  two files of each book are copied, as they were, and synced to the disk
+  before it is changed (`<backup-dir>/<tenant>/<id>/`), and where the run
+  keeps its journal, `migration.log`, created (with the directory's own
+  entry synced) before the first book and written line by line as it
+  goes.
+- Each book is written under the host's exclusive content lock of its
+  tenant — the cross-process lock the host's own writers take — so a running
+  host waits for it (and the command waits for the host, up to
+  `H5P_HOST_MUTATION_WAIT_MS`; a book still locked then is journalled as
+  `content-locked` and left as it was). `content.json` is written first,
+  then `h5p.json`, each through a temporary file renamed over the old one; a
+  crash in between leaves the stock root in `h5p.json`, so the next run
+  converts the book again — after an interrupted `--apply`, run it again
+  before anyone edits (such a book has `VMB.Column` chapters under the stock
+  root until then). The books of a tenant are listed under its shared
+  content lock too, so a save the host is publishing right then is not
+  missed (a tenant still locked after the wait: `content-locked` with
+  `content=-`). A malformed lock setting (`H5P_HOST_MUTATION_WAIT_MS`,
+  `H5P_HOST_OPERATION_RETENTION_MS`, `H5P_HOST_LOCK_*`) stops the run before
+  anything is created. It is not a journalled host transaction: no
+  operation is recorded, and Shelf accounts no usage for it. The content's
+  `revision` changes, so an editor that had the book open is refused its
+  next save as changed elsewhere: run it when no one edits, best with Shelf
+  stopped or in a maintenance window. The host itself may run.
+- It must run as the user that owns the host's data (its service user):
+  the files it writes and the lock files it creates belong to the user
+  running it, and the command refuses any other user, root included.
+- The journal (stdout, failures on stderr, and `migration.log`) names
+  tenants and content ids only — no titles, content or paths; nor does the
+  command print the data or libraries directory it read
+  (`H5P_HOST_DATA_DIR`, `H5P_LIBRARIES_DIR`, or `--data-dir`,
+  `--libraries-dir`). A book it cannot read or convert (unparsable JSON, an
+  unreadable directory) is journalled as `failed` with a fixed reason and
+  the others go on; an `h5p.json` that is not a book's metadata (no object,
+  no `mainLibrary`) is such a failure. Exit status: `0` — nothing failed;
+  `1` — some books failed, or a journal line could not be appended during
+  the run; `2` — nothing was done (usage, no pair installed, an unreadable
+  preview journal, a malformed lock setting, the wrong user, a backup
+  directory or journal file that cannot be created and synced).
+
+**On a server**, in the host's checkout, after `npm run build`, as its
+service user and with its environment (the unit's `EnvironmentFile`):
+
+```bash
+# 1. dry run: which books, and the target pair
+npm run migrate:root-to-vmb -- --shelf-tenants-dir <Shelf data>/tenants
+# 2. a backup of the data directory as usual (the command also keeps copies)
+# 3. apply
+npm run migrate:root-to-vmb -- --shelf-tenants-dir <Shelf data>/tenants \
+  --apply --backup-dir <new directory, e.g. /var/backups/root-migration-2026-12-04>
+# 4. check: open a converted book in the editor (no upgrade dialog, or one
+#    naming only nested content types), save it, and play it
+```
+
+A book is restored from the copies by putting both files back under the
+same lock-free conditions as any manual repair: with the host stopped.
 
 ## Licenses page
 

@@ -199,11 +199,31 @@ const messages = {
       '{message} El guardado se repetirá al renovar la sesión; volver a guardar hace lo mismo.',
       '{message} შენახვა სესიის განახლების შემდეგ განმეორდება; შენახვაზე ხელახლა დაჭერას იგივე შედეგი ექნება.'
     ],
+  'The save did not finish: its answer broke off. It may have completed; save again to recover its result.':
+    [
+      'Сохранение не завершилось: ответ оборвался. Возможно, оно выполнено; сохраните ещё раз, чтобы получить его результат.',
+      'El guardado no terminó: su respuesta se interrumpió. Puede que se haya completado; guarde de nuevo para recuperar su resultado.',
+      'შენახვა არ დასრულდა: პასუხი შეწყდა. შესაძლოა შესრულდა; ხელახლა შეინახეთ მისი შედეგის მისაღებად.'
+    ],
+  'The save was stored, but its answer did not arrive. Save again to pick up its result.':
+    [
+      'Сохранение выполнено, но ответ на него не пришёл. Сохраните ещё раз, чтобы получить его результат.',
+      'El guardado se realizó, pero su respuesta no llegó. Guarde de nuevo para recuperar su resultado.',
+      'შენახვა შესრულდა, მაგრამ პასუხი არ მოვიდა. ხელახლა შეინახეთ მისი შედეგის მისაღებად.'
+    ],
   'Editor service request failed ({status}).': [
     'Запрос к сервису редактора завершился ошибкой ({status}).',
     'Falló la solicitud al servicio del editor ({status}).',
     'რედაქტორის სერვისის მოთხოვნა ვერ შესრულდა ({status}).'
   ],
+  // The host's own text (src/root-library.ts), worded here by its exact
+  // English: the page shows a load failure's message through `t`.
+  'VMB.InteractiveBook is not installed on the editor service, so no book can be created. Contact the administrator.':
+    [
+      'На сервисе редактора не установлена библиотека VMB.InteractiveBook, поэтому создать книгу нельзя. Обратитесь к администратору.',
+      'VMB.InteractiveBook no está instalado en el servicio del editor, por lo que no se puede crear ningún libro. Póngase en contacto con el administrador.',
+      'რედაქტორის სერვისზე VMB.InteractiveBook არ არის დაინსტალირებული, ამიტომ წიგნის შექმნა შეუძლებელია. მიმართეთ ადმინისტრატორს.'
+    ],
   'The editor could not load its libraries ({reason}).': [
     'Редактор не смог загрузить библиотеки ({reason}).',
     'El editor no pudo cargar sus bibliotecas ({reason}).',

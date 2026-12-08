@@ -31,7 +31,10 @@ export async function directorySize(directory: string): Promise<number> {
 
 /**
  * Deletes files under `directory` that have not been written to for `maxAgeMs`,
- * then prunes the directories left empty. Returns the number of files removed.
+ * then prunes the directories left empty — except those in `keep` (absolute
+ * paths): a directory a service creates once and then expects to find, like
+ * the export directory under the upload staging directory. Returns the number
+ * of files removed.
  *
  * Temporary H5P files expire at `createdAt + temporaryFileLifetime` and are
  * never rewritten, so modification time is an accurate stand-in for expiry —
@@ -41,7 +44,8 @@ export async function directorySize(directory: string): Promise<number> {
 export async function sweepExpired(
   directory: string,
   maxAgeMs: number,
-  now = Date.now()
+  now = Date.now(),
+  keep: ReadonlySet<string> = new Set()
 ): Promise<number> {
   let removed = 0;
   const entries = await fs
@@ -51,9 +55,11 @@ export async function sweepExpired(
     const entry = entries[index];
     const entryPath = path.join(directory, entry.name);
     if (entry.isDirectory()) {
-      removed += await sweepExpired(entryPath, maxAgeMs, now);
+      removed += await sweepExpired(entryPath, maxAgeMs, now, keep);
       // Only removes the directory when it is already empty.
-      await fs.rmdir(entryPath).catch(() => undefined);
+      if (!keep.has(path.resolve(entryPath))) {
+        await fs.rmdir(entryPath).catch(() => undefined);
+      }
     } else if (entry.isFile()) {
       const stats = await fs.stat(entryPath).catch(() => undefined);
       if (stats && now - stats.mtimeMs > maxAgeMs) {
@@ -72,6 +78,8 @@ export interface JanitorOptions {
   tenantSubdirectory: string;
   /** Additional absolute directories to sweep (e.g. the upload staging dir). */
   extraDirectories?: string[];
+  /** Directories inside those that are never removed, even when empty. */
+  keepDirectories?: string[];
   maxAgeMs: number;
   intervalMs: number;
   log: Logger;
@@ -111,9 +119,19 @@ export function startTemporaryFileJanitor(options: JanitorOptions): () => void {
           targets.push(path.join(dataRoot, entry.name, tenantSubdirectory))
         );
 
+      const keep = new Set(
+        (options.keepDirectories || []).map((directory) =>
+          path.resolve(directory)
+        )
+      );
       let removed = 0;
       for (let index = 0; index < targets.length; index += 1) {
-        removed += await sweepExpired(targets[index], maxAgeMs);
+        removed += await sweepExpired(
+          targets[index],
+          maxAgeMs,
+          Date.now(),
+          keep
+        );
       }
       if (removed > 0) {
         log.info({ removed }, 'Removed expired temporary files');

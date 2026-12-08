@@ -33,6 +33,7 @@ import {
   keepDeclaredDependencies
 } from '../h5p/exam-package';
 import { storePackageContent } from '../h5p/whole-package';
+import { assertSaveRoot, newContentLibrary } from '../root-library';
 
 interface WebRequest<P = Request['params']> extends Request<P> {
   ctx: WebContext;
@@ -53,23 +54,14 @@ function resolveContentId(raw: string): string | undefined {
   return raw === 'new' ? undefined : raw;
 }
 
-// Optional deployment default (`MachineName major.minor`, e.g.
-// "VMB.InteractiveBook 1.6") for content created through the editor UI.
-// Unset keeps h5p-server's stock behaviour: the editor model carries no
-// library and the client (editor-host.js's `ns.Editor`) shows the
-// content-type hub instead of going straight to a form. Read per request
-// rather than cached at import so it follows the environment.
-function defaultLibraryForNewContent(): string | undefined {
-  const value = (process.env.EDITOR_DEFAULT_LIBRARY || '').trim();
-  return value || undefined;
-}
-
 /**
  * GET /api/v1/content/:contentId/edit
  *
- * Returns the editor model. For a new item it is the bare editor model; for an
- * existing item the stored library, params and metadata are merged into the
- * model so the client can rehydrate the editor, together with the content's
+ * Returns the editor model. For a new item it is the bare editor model on the
+ * newest installed book root (`503 rootLibraryUnavailable` without one,
+ * root-library.ts); for an existing item the stored library, params and
+ * metadata are merged into the model so the client can rehydrate the
+ * editor, together with the content's
  * current `revision` — what the next save presents as `If-Match` so a change
  * made in another window is refused instead of overwritten — and the
  * `missingLibraries` it names but this host does not have installed — or has,
@@ -111,7 +103,9 @@ editContent.get('/api/v1/content/:contentId/edit', async (req, res, next) => {
     model.integration = withCoreAssetsIntegration(model.integration);
 
     if (!contentId) {
-      const defaultLibrary = defaultLibraryForNewContent();
+      // Straight to the book's form: the page offers no other content type
+      // (root-library.ts).
+      const library = await newContentLibrary(h5pEditor);
       res.json({
         keywords: [],
         published: false,
@@ -119,7 +113,7 @@ editContent.get('/api/v1/content/:contentId/edit', async (req, res, next) => {
           ...bookSizeLimits(),
           maxFileBytes: editorMaxUploadBytes()
         },
-        h5p: defaultLibrary ? { ...model, library: defaultLibrary } : model
+        h5p: { ...model, library }
       });
       return;
     }
@@ -226,6 +220,11 @@ async function storedBookIdMode(
  * files of `vmbExam.media` are stored (`422 exam-media-missing` for an
  * editor save).
  *
+ * `bookRoot` (the editor save and a generation, not an import) holds the
+ * payload's `library` to the book root, or a stored content's own root
+ * (`422 rootLibraryNotAllowed`, root-library.ts), checked before anything
+ * else is read or written.
+ *
  * A reference to another content's media makes h5p-server copy that file, so
  * the save refuses one (`422 paste-source-refused`) unless `pasteSources`
  * names its source; only the editor save route passes any (paste-sources.ts).
@@ -241,10 +240,14 @@ export async function saveEditorContent(
     packageContent?: string;
     declaredDependencies?: ILibraryName[];
     pasteSources?: ReadonlySet<string>;
+    bookRoot?: boolean;
   }
 ): Promise<{ contentId: string; metadata: unknown; bookId: string | null }> {
   const contentId = resolveContentId(rawContentId);
   const payload = savePayload(body);
+  if (options.bookRoot) {
+    await assertSaveRoot(ctx.h5pEditor, contentId, payload.library);
+  }
   // An exam arrives with its files only through the import routes. The
   // editor's "Upload" tab copies just what the open part references, and a
   // new publication may reuse the old file names with new ciphertext, so

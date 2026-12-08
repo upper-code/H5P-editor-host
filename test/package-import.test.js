@@ -521,13 +521,16 @@ async function leftoverStaging(directory) {
   );
 }
 
+// A new content must be a book (src/root-library.ts): a save of `new` names
+// the book root, which the checks before any library is read let through.
 const editorSave = (port, id, params, headers = {}) =>
   rawSend(
     port,
     'PATCH',
     `${CORE}/api/v1/content/${id}`,
     {
-      library: 'H5P.MediaFixture 1.0',
+      library:
+        id === 'new' ? 'VMB.InteractiveBook 1.0' : 'H5P.MediaFixture 1.0',
       params,
       metadata: { title: 'Exam', license: 'U' }
     },
@@ -555,11 +558,16 @@ async function storeOnDisk(content, id, params, preloadedDependencies, files) {
 }
 
 /** A binary GET; `rawGet` decodes the body as text. */
-function download(port, requestPath) {
+function download(port, requestPath, headers = {}) {
   return new Promise((resolve, reject) => {
     http
       .get(
-        { port, host: '127.0.0.1', path: requestPath, headers: auth },
+        {
+          port,
+          host: '127.0.0.1',
+          path: requestPath,
+          headers: { ...auth, ...headers }
+        },
         (response) => {
           const chunks = [];
           response.on('data', (chunk) => chunks.push(chunk));
@@ -573,6 +581,26 @@ function download(port, requestPath) {
       )
       .on('error', reject);
   });
+}
+
+/** The real import's snapshot also pins the current source and its export. */
+async function sourcePin(port, answer) {
+  const snapshot = answer.sourceSnapshot;
+  assert.ok(snapshot, JSON.stringify(answer));
+  assert.equal(answer.sourceSnapshotError, undefined);
+  assert.equal(snapshot.contentId, answer.contentId);
+  assert.equal(snapshot.revision, answer.revision);
+  const current = await rawGet(
+    port,
+    `${CORE}/api/v1/content/${answer.contentId}/source-snapshot`,
+    auth
+  );
+  assert.equal(current.status, 200, current.body);
+  assert.deepEqual(JSON.parse(current.body), snapshot);
+  return {
+    'if-match': snapshot.revision,
+    'x-source-snapshot-token': snapshot.sourceSnapshotToken
+  };
 }
 
 async function zipEntries(bytes) {
@@ -637,10 +665,14 @@ test('a package without vmbExam is imported as before', async (t) => {
     async (port) => {
       const created = await importPackage(
         port,
-        await examPackage(plain, examFiles)
+        await examPackage(plain, examFiles),
+        '',
+        { 'x-source-snapshot': 'want' }
       );
       assert.equal(created.status, 201, created.body);
-      const { contentId } = JSON.parse(created.body);
+      const answer = JSON.parse(created.body);
+      const { contentId } = answer;
+      const headers = await sourcePin(port, answer);
       const stored = await storedJson(content, contentId, 'content.json');
       assert.notEqual(stored.media.image.path, 'images/open.png');
       assert.deepEqual(await mediaOf(content, contentId), [
@@ -651,6 +683,15 @@ test('a package without vmbExam is imported as before', async (t) => {
           'H5P.ExamFixture 1.0'
         )
       );
+      const exported = await download(
+        port,
+        `${CORE}/api/v1/content/${contentId}/download`,
+        headers
+      );
+      assert.equal(exported.status, 200, exported.body.toString());
+      const entries = await zipEntries(exported.body);
+      assert.ok(entries.includes(`content/${stored.media.image.path}`));
+      assert.ok(entries.includes('H5P.MediaFixture-1.0/library.json'));
 
       // A version without vmbExam over an exam book: the dependencies are
       // recomputed as usual, the old exam's files stay as orphans.
@@ -1250,18 +1291,25 @@ test('an exported exam book re-imports to the same files and dependencies', asyn
   const { content } = tenant.context.paths;
   await withHost(
     async (port) => {
-      const created = await importPackage(port, await examPackage());
+      const created = await importPackage(port, await examPackage(), '', {
+        'x-source-snapshot': 'want'
+      });
       assert.equal(created.status, 201, created.body);
-      const { contentId } = JSON.parse(created.body);
+      const answer = JSON.parse(created.body);
+      const { contentId } = answer;
+      const headers = await sourcePin(port, answer);
       const exported = await download(
         port,
-        `${CORE}/api/v1/content/${contentId}/download`
+        `${CORE}/api/v1/content/${contentId}/download`,
+        headers
       );
       assert.equal(exported.status, 200, exported.body.toString());
       const entries = await zipEntries(exported.body);
       for (const name of Object.keys(examFiles)) {
         assert.ok(entries.includes(`content/${name}`), entries.join());
       }
+      assert.ok(entries.includes('H5P.ExamFixture-1.0/library.json'));
+      assert.ok(entries.includes('H5P.MediaFixture-1.0/library.json'));
       const again = await importPackage(port, exported.body);
       assert.equal(again.status, 201, again.body);
       const copy = JSON.parse(again.body).contentId;
@@ -1676,7 +1724,7 @@ test('an editor save of an exam package loaded through the Upload tab is refused
         'POST',
         `${CORE}/api/v1/generated-content`,
         {
-          library: 'H5P.MediaFixture 1.0',
+          library: 'VMB.InteractiveBook 1.0',
           params: examParams(),
           metadata: { title: 'Exam', license: 'U' }
         },
@@ -1905,6 +1953,49 @@ test('a package on a library version that is not installed is refused without th
       }
       assert.deepEqual(await fs.readdir(content), []);
       assert.deepEqual(await fs.readdir(tmp), []);
+    },
+    { tenant }
+  );
+});
+
+test('a kept outdated import saves its own bytes without confirming a source snapshot of the installed newer library', async (t) => {
+  const tenant = await mediaTenant(t);
+  const { content } = tenant.context.paths;
+  await withHost(
+    async (port) => {
+      const created = await importPackage(port, await outdatedPackage(), '', {
+        ...keepOutdated,
+        'x-source-snapshot': 'want'
+      });
+      assert.equal(created.status, 201, created.body);
+      const answer = JSON.parse(created.body);
+      assert.ok(answer.deltaBytes > 0);
+      assert.equal(answer.sourceSnapshot, null);
+      assert.equal(answer.sourceSnapshotError.code, 'library-missing');
+      assert.deepEqual(
+        await storedJson(content, answer.contentId, 'content.json'),
+        outdatedParams
+      );
+      assert.deepEqual(
+        (await storedJson(content, answer.contentId, 'h5p.json'))
+          .preloadedDependencies,
+        outdatedDependencies
+      );
+      assert.deepEqual(await mediaOf(content, answer.contentId), [
+        'files/unreferenced.txt',
+        'images/old pixel.png'
+      ]);
+      const current = await rawGet(
+        port,
+        `${CORE}/api/v1/content/${answer.contentId}/source-snapshot`,
+        auth
+      );
+      assert.equal(current.status, 422, current.body);
+      assert.equal(JSON.parse(current.body).code, 'library-missing');
+      assert.equal(
+        await contentRevision(content, answer.contentId),
+        answer.revision
+      );
     },
     { tenant }
   );
@@ -2893,10 +2984,12 @@ test('the Upload tab leaves a paste reference to the save of its form', async (t
       const params = pastedVideo(`../content/${sourceId}/images/source.png`);
       const { content: form } = await uploadTab(port, await packageOf(params));
       assert.deepEqual(form, params);
+      // Over a stored book: a new content would have to be the book root,
+      // which this fixture does not install.
       const saved = await rawSend(
         port,
         'PATCH',
-        `${CORE}/api/v1/content/new`,
+        `${CORE}/api/v1/content/${sourceId}`,
         {
           library: 'H5P.MediaFixture 1.0',
           metadata: { ...metadata, title: 'Uploaded' },

@@ -816,3 +816,52 @@ test('turning a group into a list, or a single-field group into sub-content, is 
     assert.equal(await marker(), 'old');
   }
 });
+
+test('with H5P_HOST_INSTANCE_LOCK the run takes the host instance lock and refuses while it is held', async (t) => {
+  const source = tmpDir(t, 'h5p-src-');
+  const target = tmpDir(t, 'h5p-dst-');
+  await writeLibrary(source, 'H5P.ArithmeticQuiz-1.1', {
+    machineName: 'H5P.ArithmeticQuiz',
+    majorVersion: 1,
+    minorVersion: 1
+  });
+  const lock = path.join(tmpDir(t, 'h5p-lock-'), 'instance.lock');
+  // Stand-ins for flock(1): one whose lock is held (`-E` code), one that
+  // takes it and runs the command. Arguments: -n -E <code> <file> <cmd…>.
+  const bin = tmpDir(t, 'h5p-flock-');
+  const fake = (name, body) => {
+    const dir = path.join(bin, name);
+    fsSync.mkdirSync(dir);
+    fsSync.writeFileSync(path.join(dir, 'flock'), `#!/bin/sh\n${body}\n`, {
+      mode: 0o755
+    });
+    return dir;
+  };
+  const held = fake('held', 'echo "$4" > "$FLOCK_SEEN"; exit "$3"');
+  const free = fake('free', 'echo "$4" > "$FLOCK_SEEN"; shift 4; exec "$@"');
+  const seen = path.join(bin, 'seen');
+  const env = (dir) => ({
+    H5P_LIBRARY_SOURCE_DIR: source,
+    H5P_LIBRARIES_DIR: target,
+    H5P_HOST_INSTANCE_LOCK: lock,
+    FLOCK_SEEN: seen,
+    PATH: `${dir}${path.delimiter}${process.env.PATH}`
+  });
+
+  const refused = await run(env(held));
+  assert.equal(refused.code, 1, refused.stderr);
+  assert.match(refused.stderr, /holds .*instance\.lock\. Stop the host/);
+  assert.equal(fsSync.readFileSync(seen, 'utf8').trim(), lock);
+  assert.ok(
+    !fsSync.existsSync(path.join(target, 'H5P.ArithmeticQuiz-1.1')),
+    'nothing was provisioned'
+  );
+
+  const done = await run(env(free));
+  assert.equal(done.code ?? 0, 0, done.stderr);
+  assert.ok(
+    fsSync.existsSync(
+      path.join(target, 'H5P.ArithmeticQuiz-1.1', 'library.json')
+    )
+  );
+});

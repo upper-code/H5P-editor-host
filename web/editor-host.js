@@ -390,10 +390,19 @@ async function fetchJson(url, options) {
     ...options,
     ...(controller ? { signal: controller.signal } : {})
   });
+  return answerJson(response, controller, epoch);
+}
+
+// The JSON answer of a request `fetchJson` sent (in session `epoch`), or the
+// error it stands for.
+async function answerJson(response, controller, epoch) {
   let text;
   if (response.status === 401) {
     sessionExpired(epoch);
   }
+  // Whether an error's body could not be read or parsed: then its `code`
+  // is unknown, and so is whether the refusal was a verdict (`isDefinitive`).
+  let unreadBody = false;
   if (!response.ok) {
     // Preserve the HTTP verdict even if its body fails or never ends: a
     // 401 needs renewal, a definitive 4xx settles the body, and a 403/5xx
@@ -407,6 +416,14 @@ async function fetchJson(url, options) {
     data = text ? JSON.parse(text) : {};
   } catch (error) {
     // Status handling below produces the useful error.
+    unreadBody = true;
+  }
+  if (
+    !response.ok &&
+    (!text || data === null || typeof data !== 'object' || Array.isArray(data))
+  ) {
+    unreadBody = true;
+    data = {};
   }
   if (!response.ok) {
     // The status is what tells a verdict on this body (a 4xx) apart from an
@@ -427,11 +444,37 @@ async function fetchJson(url, options) {
         epoch,
         ...(typeof data.code === 'string' && data.code
           ? { code: data.code }
-          : {})
+          : {}),
+        // "Try again later", not a verdict on the body (`isDefinitive`);
+        // its seconds, when it names them, go on to the `error` DTO.
+        ...retryAfterOf(response),
+        ...(unreadBody ? { unreadBody: true } : {})
       }
     );
   }
   return data;
+}
+
+// What an error answer's `Retry-After` says: `retryAfter` when it is there at
+// all, `retryAfterSeconds` when it is a number of seconds (not a date).
+function retryAfterOf(response) {
+  let value;
+  try {
+    value =
+      typeof response.headers?.get === 'function'
+        ? response.headers.get('retry-after')
+        : null;
+  } catch (error) {
+    return {};
+  }
+  if (!value) return {};
+  const seconds = /^\d+$/.test(String(value).trim())
+    ? Number(String(value).trim())
+    : NaN;
+  return {
+    retryAfter: true,
+    ...(Number.isSafeInteger(seconds) ? { retryAfterSeconds: seconds } : {})
+  };
 }
 
 // An error body, or '' when it cannot be read within a few seconds; then the
@@ -455,16 +498,247 @@ async function errorBodyText(response, controller) {
   }
 }
 
-// Statuses that are a verdict on this exact request body: replaying it would
+// An embedder that sends the book's source on after the save (stage H)
+// answers the save with a progress stream instead of JSON: `200`
+// `application/x-ndjson`, one JSON object per line, ending with one `success`
+// or `error` (docs/USAGE.md, "Source snapshot"). Refusals before the stream
+// starts are ordinary statuses with a JSON body, as before.
+const SAVE_STREAM_TYPE = 'application/x-ndjson';
+
+// The save request: `fetchJson`, except that a streamed answer is read
+// line by line. Resolves `{ result, source }` — the host's save answer and,
+// for a streamed one, what became of the source (`stored`, `failed` with the
+// embedder's `code`/`message`, or `unknown` when the stream broke off after
+// the save was stored) — or rejects as `fetchJson` does. `current` tells
+// whether the attempt is still the one the parent waits for: progress of one
+// it gave up on is not posted.
+async function fetchSave(url, options, current = () => true) {
+  const epoch = sessionEpoch;
+  const controller =
+    typeof AbortController === 'function' ? new AbortController() : null;
+  const response = await fetch(url, {
+    credentials: 'same-origin',
+    ...options,
+    ...(controller ? { signal: controller.signal } : {})
+  });
+  const type =
+    response.ok && typeof response.headers?.get === 'function'
+      ? String(response.headers.get('content-type') || '').toLowerCase()
+      : '';
+  if (!type.startsWith(SAVE_STREAM_TYPE)) {
+    return { result: await answerJson(response, controller, epoch) };
+  }
+  return readSaveStream(response, epoch, current);
+}
+
+// The lines of a streamed answer as they arrive; the whole text at once
+// where the browser cannot read a body as a stream.
+async function* streamLines(response) {
+  const reader =
+    typeof TextDecoder === 'function' ? response.body?.getReader?.() : null;
+  if (!reader) {
+    yield* String(await response.text()).split('\n');
+    return;
+  }
+  const decoder = new TextDecoder();
+  let buffered = '';
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      buffered += done
+        ? decoder.decode()
+        : decoder.decode(value, { stream: true });
+      const lines = buffered.split('\n');
+      buffered = lines.pop();
+      yield* lines;
+      if (done) break;
+    }
+    yield buffered;
+  } finally {
+    // Read to its final line or given up: the rest of the body is not
+    // wanted, and cancelling it closes the connection now.
+    reader.cancel?.()?.catch?.(() => undefined);
+    reader.releaseLock?.();
+  }
+}
+
+const SAVE_STREAM_BROKE =
+  'The save did not finish: its answer broke off. It may have completed; ' +
+  'save again to recover its result.';
+const SAVE_ANSWER_MISSING =
+  'The save was stored, but its answer did not arrive. Save again to ' +
+  'pick up its result.';
+
+// Reads a save's progress stream to its final event. `progress` lines are
+// passed on as `save-progress`; `saved` carries the host's save answer once
+// the embedder stored it (the book's source may still fail after it); the
+// final `success` carries it again with the `source` the embedder stored,
+// `error` the embedder's `code`, `message`, `status` and whether the save
+// itself was stored (`localSaved`). A refusal of the save itself rejects like
+// an error status, so its operation is kept or dropped as before; a stored
+// save whose host answer came (`save`, or a `saved` line) resolves — its
+// operation is settled whatever became of the source. An `error` that says
+// the save is stored but passes no host answer on rejects without a status,
+// keeping the operation for the next save to recover from the host journal.
+async function readSaveStream(response, epoch, current) {
+  let saved;
+  let final;
+  try {
+    for await (const line of streamLines(response)) {
+      if (!line.trim()) continue;
+      let event;
+      try {
+        event = JSON.parse(line);
+      } catch (error) {
+        // A line that is not JSON says nothing; the final event decides.
+        continue;
+      }
+      if (!event || typeof event !== 'object') continue;
+      if (event.type === 'progress') {
+        if (!current()) continue;
+        notify('save-progress', {
+          ...(typeof event.phase === 'string' ? { phase: event.phase } : {}),
+          ...(Number.isSafeInteger(event.bytes) ? { bytes: event.bytes } : {}),
+          ...(Number.isSafeInteger(event.totalBytes)
+            ? { totalBytes: event.totalBytes }
+            : {})
+        });
+      } else if (event.type === 'saved' && event.save) {
+        saved = event.save;
+      } else if (event.type === 'success' || event.type === 'error') {
+        final = event;
+        break;
+      }
+    }
+  } catch (error) {
+    // The connection broke off: the final event, if any, never came.
+  }
+  const stored = final?.save || saved;
+  // The answer of the write is the final line's, or the `saved` line's when
+  // the final one does not repeat it.
+  if (final?.type === 'success' && stored) {
+    return {
+      result: stored,
+      source: {
+        ...(final.source && typeof final.source === 'object'
+          ? final.source
+          : {}),
+        outcome: 'stored'
+      }
+    };
+  }
+  if (final?.type === 'error' && (final.localSaved === true || saved)) {
+    if (!stored) {
+      // The embedder says the write is stored but did not pass its answer
+      // on: without its revision the operation stays for the next save to
+      // send again under its key, which the host's journal answers. Not
+      // a broken stream: the embedder's word on the source rides along.
+      throw Object.assign(new Error(SAVE_ANSWER_MISSING), {
+        localSaved: true,
+        ...(typeof final.code === 'string' && final.code
+          ? { sourceCode: final.code }
+          : {})
+      });
+    }
+    return {
+      result: stored,
+      source: {
+        outcome: 'failed',
+        ...(typeof final.code === 'string' ? { code: final.code } : {}),
+        ...(typeof final.message === 'string'
+          ? { message: final.message }
+          : {}),
+        ...(Number.isSafeInteger(final.retryAfterSeconds)
+          ? { retryAfterSeconds: final.retryAfterSeconds }
+          : {}),
+        ...(final.data && typeof final.data === 'object'
+          ? { data: final.data }
+          : {})
+      }
+    };
+  } else if (final?.type === 'error') {
+    // A refusal the embedder streamed is the status it would have answered
+    // with; without one it is a failure that may be retried.
+    const status =
+      Number.isSafeInteger(final.status) && final.status >= 400
+        ? final.status
+        : 502;
+    // As for a JSON answer: a session that ran out is renewed, and the
+    // operation waits for that renewal.
+    if (status === 401) {
+      sessionExpired(epoch);
+    }
+    throw Object.assign(
+      new Error(
+        typeof final.message === 'string' && final.message
+          ? final.message
+          : t('Editor service request failed ({status}).', { status })
+      ),
+      {
+        status,
+        epoch,
+        ...(typeof final.code === 'string' && final.code
+          ? { code: final.code }
+          : {}),
+        ...(Number.isSafeInteger(final.retryAfterSeconds)
+          ? {
+              retryAfter: true,
+              retryAfterSeconds: final.retryAfterSeconds
+            }
+          : {})
+      }
+    );
+  }
+  if (saved) {
+    return { result: saved, source: { outcome: 'unknown' } };
+  }
+  throw new Error(SAVE_STREAM_BROKE);
+}
+
+// Refusals the embedder makes before the host sees the save, about its own
+// state rather than this body: its user lock is still held by an earlier
+// request (a save whose stream broke off may hold it for minutes), its
+// staging or quota queue is busy, the book's id is bound elsewhere. Codes of
+// the embedder's, never the host's (docs/USAGE.md, "Source snapshot").
+const EMBEDDER_REFUSAL_CODES = new Set([
+  'storageOperationInProgress',
+  'storageBusy',
+  'editorStagingBusy',
+  'quota-busy',
+  'quota-backlog',
+  'editorBookIdConflict'
+]);
+
+// Errors that are a verdict on this exact request body: replaying it would
 // fail the same way forever and block every later save. Authentication can
 // fail in Shelf before Host sees a retry: 401/403 say nothing about whether
 // an earlier request committed. Keep its key, body, target and revision until
 // authentication is restored (a 401 is replayed on `session-renewed`, see
 // `replaySave`). 408/429, every 5xx, a network failure and the
-// request deadline also leave the attempt replayable.
-function isDefinitive(status) {
-  return (
-    status >= 400 && status < 500 && ![401, 403, 408, 429].includes(status)
+// request deadline also leave the attempt replayable. So does an embedder's
+// own refusal (a code above, or any 4xx with `Retry-After`) of an operation
+// that already went out once (`sentBefore`), and the first 4xx of such an
+// operation whose body could not be read (its code unknown; `submitContent`
+// passes `unreadKept` false for a second one, taking it for the verdict it
+// most likely is, so a refusal that never passes cannot hold every later
+// save back): the host may have stored
+// that earlier send, and only a replay under its key recovers its revision —
+// dropped, the next save would carry the old `If-Match` and be refused as
+// changed elsewhere. A first send refused that way stored nothing, so it is
+// dropped as before and the next save starts afresh.
+function isDefinitive(error, sentBefore = false, unreadKept = true) {
+  const status = error?.status;
+  if (
+    !(status >= 400 && status < 500) ||
+    [401, 403, 408, 429].includes(status)
+  ) {
+    return false;
+  }
+  return !(
+    sentBefore &&
+    (EMBEDDER_REFUSAL_CODES.has(error.code) ||
+      error.retryAfter === true ||
+      (error.unreadBody === true && unreadKept))
   );
 }
 
@@ -788,6 +1062,7 @@ function watchEditorModel(iframeWindow) {
             markChanged();
           });
         }
+        hideRootLibraryChoice(selector);
       }
     );
   }
@@ -840,12 +1115,60 @@ function watchEditorModel(iframeWindow) {
 }
 
 /**
+ * Hides the choice of the content's main library: the top-level content-type
+ * menu (`select[name=h5peditor-library]` with the hub off), its tutorial and
+ * example links and its copy/paste buttons — a paste there replaces the whole
+ * content, root library included. A book is the only content this host
+ * creates (src/root-library.ts): a new content opens on it, a stored one on
+ * its own root, and the save routes refuse any other root, so the choice
+ * could only lead to a refused save. The selector itself stays: it still
+ * loads the form, and its library list still drives the save-time upgrade
+ * (`getContent`), so stored content saves as before. Copy/paste of nested
+ * content (`H5PEditor.Library`'s buttons, deeper in the form) is untouched.
+ *
+ * Hidden inline: the selector shows its buttons once a form has loaded by
+ * removing a class, which an inline `display: none` outlasts. The buttons
+ * and links are in the page only once the selector is appended, hence the
+ * wrapped `appendTo`; at that point the form is not built yet, so the direct
+ * children it finds are the selector's own.
+ */
+function hideRootLibraryChoice(selector) {
+  const nodes = (list) => (typeof list?.get === 'function' ? list.get() : []);
+  const hide = (list) =>
+    nodes(list).forEach((node) => {
+      if (node?.style) node.style.display = 'none';
+    });
+  // The links are shown again by the selector itself whenever the chosen
+  // type has a URL (`.toggle(true)` after each load), so they leave the page
+  // instead: the selector keeps them, detached, and whatever it does to them
+  // shows nothing.
+  const detach = (list) => nodes(list).forEach((node) => node?.remove?.());
+  hide(selector.$selector);
+  const appendTo = selector.appendTo;
+  if (typeof appendTo !== 'function') {
+    return;
+  }
+  selector.appendTo = function appendWithoutRootChoice($element, ...rest) {
+    const result = appendTo.call(this, $element, ...rest);
+    hide(this.$selector);
+    detach(this.$tutorialUrl);
+    detach(this.$exampleUrl);
+    if (typeof $element?.children === 'function') {
+      hide($element.children('.h5peditor-copypaste-wrap'));
+    }
+    return result;
+  };
+}
+
+/**
  * Fails the ready watch once, with a message the parent sees as an `error`
  * DTO. A no-op once `readyState` has already left 'loading' — the watchers
  * below stay bound for the page's life (the form iframe can reload), but only
  * the first failure (or the first success, in `awaitEditorReady`) matters.
+ * `details` join the DTO (the page's own load failure: the host's `status`
+ * and `code`, `bootstrapFailure`).
  */
-function failReady(message, generation = editorGeneration) {
+function failReady(message, generation = editorGeneration, details = {}) {
   if (readyState !== 'loading' || generation !== editorGeneration) {
     return;
   }
@@ -858,7 +1181,25 @@ function failReady(message, generation = editorGeneration) {
   readyState = 'failed';
   upgrading = false;
   if (offer) offer.hidden = true;
-  showError(message, revision ? { revision } : {});
+  showError(message, { ...(revision ? { revision } : {}), ...details });
+}
+
+/**
+ * What the `error` DTO of a failed page load carries besides its text: the
+ * host's `status` and `code` when the host answered with one — the edit
+ * model's `503 rootLibraryUnavailable` (no book root installed for a new
+ * content, src/root-library.ts), say — so the parent can tell a verdict of
+ * the host from a load that never got an answer. Additive: a parent that
+ * reads neither field sees the message as before.
+ */
+function bootstrapFailure(error) {
+  if (typeof error?.status !== 'number') return {};
+  return {
+    status: error.status,
+    ...(typeof error.code === 'string' && error.code
+      ? { code: error.code }
+      : {})
+  };
 }
 
 /**
@@ -1036,7 +1377,9 @@ async function submitContent(attempt, content, submittedVersion) {
       // The newest send of this operation is the one whose 401 counts.
       sent = ++sendCount;
       pending.lastSend = sent;
-      const result = await fetchJson(
+      // How often the operation went out (`isDefinitive`).
+      pending.sends = (pending.sends || 0) + 1;
+      const { result, source } = await fetchSave(
         hostUrl(`api/v1/content/${encodeURIComponent(pending.target)}`),
         {
           method: 'PATCH',
@@ -1051,7 +1394,9 @@ async function submitContent(attempt, content, submittedVersion) {
               : {})
           },
           body: pending.body
-        }
+        },
+        // Progress is the current attempt's while the parent still waits.
+        () => current() && !timedOut
       );
       // A 2xx may contain a proxy's HTML page or an incomplete receipt.
       // Validate both a normal save and a replay before either can consume
@@ -1078,13 +1423,15 @@ async function submitContent(attempt, content, submittedVersion) {
             'have completed; try again to recover its result.'
         );
       }
-      return result;
+      return { result, source };
     };
     if (pendingSave && pendingSave.body !== body) {
       // Resolve the previous ambiguous save before applying newly edited
       // input. A definitive rejection of it is reported by the catch below,
-      // which also drops it, so the retry starts from this newer body.
-      const recovered = await send(pendingSave);
+      // which also drops it, so the next save starts from the newer body; a
+      // refusal that is no verdict (`isDefinitive`) keeps it, and the newer
+      // body waits until a later save has recovered it.
+      const { result: recovered } = await send(pendingSave);
       // A superseded attempt settles nothing: the id this answer carries is
       // dropped with it, so the operation has to stay for whoever is current
       // to replay. Dropping the key here instead would leave a newer attempt
@@ -1111,7 +1458,7 @@ async function submitContent(attempt, content, submittedVersion) {
       body,
       submittedVersion
     };
-    const saved = await send(pendingSave);
+    const { result: saved, source } = await send(pendingSave);
     // Only the current attempt owns the editor state, including after a
     // replay of an older operation. A superseded attempt may still get a reply.
     if (!current()) {
@@ -1136,7 +1483,13 @@ async function submitContent(attempt, content, submittedVersion) {
       // answered, so this is here to be logged and correlated, not acted on.
       operationId: saved.operationId,
       savedBytes: saved.savedBytes || 0,
-      deltaBytes: saved.deltaBytes || 0
+      deltaBytes: saved.deltaBytes || 0,
+      // A streamed answer only (stage H): what became of the book's source
+      // the embedder sends on — `outcome` `stored` (with what the embedder
+      // stored), `failed` (its `code`, `message`) or `unknown`. The save
+      // itself is stored in every case. Not `source`: that names this page
+      // on every message.
+      ...(source ? { sourceSave: source } : {})
     });
     // The only place `dirty` is cleared, so the only place edits made after
     // this request's snapshot (while it ran, or after it timed out) have to
@@ -1148,8 +1501,23 @@ async function submitContent(attempt, content, submittedVersion) {
   } catch (error) {
     // A definitive answer settles this attempt: keeping it would replay the
     // same rejected body ahead of every later save, forever.
-    if (pendingSave === request) {
-      if (isDefinitive(error.status)) {
+    // `request` is unset when the body failed before anything was sent.
+    if (request && pendingSave === request) {
+      const sentBefore = request.sends > 1;
+      // A refusal kept for its unreadable body alone (a `4xx` with no busy
+      // code and no `Retry-After`) keeps a replayed operation once: a second
+      // one is taken for a verdict (`isDefinitive`). Nothing else spends that
+      // allowance — a `5xx`, a `401`, a refusal that asks to try later.
+      let unreadKept = true;
+      if (
+        sentBefore &&
+        !isDefinitive(error, true) &&
+        isDefinitive(error, true, false)
+      ) {
+        request.unreadRefusals = (request.unreadRefusals || 0) + 1;
+        unreadKept = request.unreadRefusals <= 1;
+      }
+      if (isDefinitive(error, sentBefore, unreadKept)) {
         if (current()) {
           pendingSave = undefined;
         }
@@ -1176,6 +1544,20 @@ async function submitContent(attempt, content, submittedVersion) {
         ...(answered ? { status: error.status } : {}),
         ...(answered && typeof error.code === 'string'
           ? { code: error.code }
+          : {}),
+        // When the refusal said when to try again (additive).
+        ...(answered && Number.isSafeInteger(error.retryAfterSeconds)
+          ? { retryAfterSeconds: error.retryAfterSeconds }
+          : {}),
+        // A streamed answer whose final `error` said the write is stored
+        // without passing its answer on: the embedder's code for the source.
+        ...(error.localSaved === true
+          ? {
+              localSaved: true,
+              ...(typeof error.sourceCode === 'string'
+                ? { code: error.sourceCode }
+                : {})
+            }
           : {})
       });
     }
@@ -2511,7 +2893,7 @@ if (expectedParentOrigin) {
     // `readyState` an honest answer for whoever reads it later. `failReady`'s
     // own guard makes this safe even on the (currently impossible) chance
     // that bootstrap rejects after the ready watch already settled.
-    failReady(error.message);
+    failReady(error.message, editorGeneration, bootstrapFailure(error));
   });
 } else {
   showError(

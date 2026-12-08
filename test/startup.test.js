@@ -114,3 +114,57 @@ for (const limit of [0, 2 ** 31 - 1]) {
     assert.doesNotMatch(output, /TimeoutOverflowWarning/);
   });
 }
+
+// The temporary-file janitor sweeps the export directory by modification
+// time, and an export that waits on a slow read writes nothing meanwhile: a
+// lifetime below the publication export timeout could remove the package of
+// an export that is still running. A blank timeout is the default (300 s).
+for (const [lifetime, timeout] of [
+  ['59999', '60000'],
+  ['299999', '']
+]) {
+  test(`a temporary-file lifetime of ${lifetime} below the publication export timeout (${timeout || 'default'}) stops startup before the port opens`, async (t) => {
+    const { code, output } = await runHost(t, {
+      H5P_HOST_TEMP_FILE_LIFETIME_MS: lifetime,
+      H5P_HOST_TEMP_SWEEP_INTERVAL_MS: '900000',
+      H5P_HOST_PUBLICATION_EXPORT_TIMEOUT_MS: timeout
+    });
+    assert.equal(code, 1, `the start failed: ${output}`);
+    assert.match(
+      output,
+      new RegExp(
+        `H5P_HOST_TEMP_FILE_LIFETIME_MS \\(${lifetime}\\) must be at least ` +
+          `H5P_HOST_PUBLICATION_EXPORT_TIMEOUT_MS \\(${timeout || '300000'}\\)`
+      )
+    );
+    assert.doesNotMatch(output, /H5P editor host started/);
+  });
+}
+
+// Only a lifetime the janitor would apply is refused: one that covers the
+// timeout starts, and so does any value while the janitor is off (a lifetime
+// or a sweep interval of 0).
+for (const [name, lifetime, interval, janitor] of [
+  ['equal to the publication export timeout', '60000', '900000', true],
+  ['above the publication export timeout', '60001', '900000', true],
+  ['of 0', '0', '900000', false],
+  ['below the timeout with a sweep interval of 0', '59999', '0', false]
+]) {
+  test(`a temporary-file lifetime ${name} allows startup`, async (t) => {
+    const { code, output } = await runHost(
+      t,
+      {
+        H5P_HOST_TEMP_FILE_LIFETIME_MS: lifetime,
+        H5P_HOST_TEMP_SWEEP_INTERVAL_MS: interval,
+        H5P_HOST_PUBLICATION_EXPORT_TIMEOUT_MS: '60000'
+      },
+      true
+    );
+    assert.equal(code, 0, output);
+    assert.match(output, /H5P editor host started/);
+    assert.match(output, /H5P editor host stopped/);
+    const disabled = /Temporary-file janitor disabled by configuration/;
+    if (janitor) assert.doesNotMatch(output, disabled);
+    else assert.match(output, disabled);
+  });
+}

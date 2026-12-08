@@ -24,6 +24,11 @@ const {
   withHost
 } = require('./host');
 
+// The library a save of new content names: the book root, the only one the
+// save routes create (src/root-library.ts). The stub storage below records
+// no `mainLibrary`, so the saves that follow name it too.
+const BOOK = 'VMB.InteractiveBook 1.8';
+
 // What h5p-server throws for an unknown content id: an H5pError whose message
 // is an internal error id, with the HTTP status beside it.
 function missingContent(contentId) {
@@ -75,7 +80,14 @@ function writingTenant(t) {
             minorVersion: 18,
             patchVersion: 3
           }
-        ]
+        ],
+        // The book root new content opens on: the newest of these.
+        'VMB.InteractiveBook': [6, 8].map((minorVersion) => ({
+          machineName: 'VMB.InteractiveBook',
+          majorVersion: 1,
+          minorVersion,
+          patchVersion: 0
+        }))
       })
     },
     async saveOrUpdateContentReturnMetaData(id, params, metadata) {
@@ -148,20 +160,8 @@ test('the edit and render routes reject a traversal content id', async () => {
   });
 });
 
-test('new content carries no default library unless EDITOR_DEFAULT_LIBRARY is set', async (t) => {
-  const { tenant } = writingTenant(t);
-  await withHost(
-    async (port) => {
-      const bare = await rawGet(port, `${CORE}/api/v1/content/new/edit`, auth);
-      assert.equal(bare.status, 200, bare.body);
-      assert.equal(JSON.parse(bare.body).h5p.library, undefined);
-    },
-    { tenant }
-  );
-});
-
-test('EDITOR_DEFAULT_LIBRARY sends new content straight to that library', async (t) => {
-  withEnv(t, { EDITOR_DEFAULT_LIBRARY: 'VMB.InteractiveBook 1.6' });
+test('new content opens on the newest installed book root, whatever EDITOR_DEFAULT_LIBRARY says', async (t) => {
+  withEnv(t, { EDITOR_DEFAULT_LIBRARY: 'H5P.Column 1.18' });
   const { tenant } = writingTenant(t);
   await withHost(
     async (port) => {
@@ -169,17 +169,16 @@ test('EDITOR_DEFAULT_LIBRARY sends new content straight to that library', async 
       assert.equal(fresh.status, 200, fresh.body);
       assert.equal(
         JSON.parse(fresh.body).h5p.library,
-        'VMB.InteractiveBook 1.6'
+        'VMB.InteractiveBook 1.8'
       );
 
-      // An existing item still reflects its own stored library, never the
-      // deployment default.
+      // An existing item still reflects its own stored library.
       const created = await rawSend(
         port,
         'PATCH',
         `${CORE}/api/v1/content/new`,
         {
-          library: 'H5P.Column 1.18',
+          library: 'VMB.InteractiveBook 1.6',
           params: { content: 'x' },
           metadata: { title: 'Book' }
         },
@@ -199,6 +198,182 @@ test('EDITOR_DEFAULT_LIBRARY sends new content straight to that library', async 
   );
 });
 
+test('new content without an installed book root is refused with rootLibraryUnavailable', async (t) => {
+  const { tenant } = writingTenant(t);
+  tenant.context.h5pEditor.libraryManager.listInstalledLibraries =
+    async () => ({
+      'H5P.InteractiveBook': [
+        {
+          machineName: 'H5P.InteractiveBook',
+          majorVersion: 1,
+          minorVersion: 15
+        }
+      ]
+    });
+  await withHost(
+    async (port) => {
+      const fresh = await rawGet(port, `${CORE}/api/v1/content/new/edit`, auth);
+      assert.equal(fresh.status, 503, fresh.body);
+      const body = JSON.parse(fresh.body);
+      assert.equal(body.code, 'rootLibraryUnavailable');
+      assert.match(body.error, /VMB\.InteractiveBook is not installed/);
+      // The editor page words this text by its exact English (its `t`).
+      assert.ok(
+        fs
+          .readFileSync(path.join(appRoot, 'web/host-language.js'), 'utf8')
+          .includes(`'${body.error}':`),
+        'web/host-language.js translates the message'
+      );
+    },
+    { tenant }
+  );
+});
+
+test('a new content or a generated one on another root library is refused, nothing written', async (t) => {
+  const { tenant } = writingTenant(t);
+  const { content } = tenant.context.paths;
+  await withHost(
+    async (port) => {
+      const before = fs.readdirSync(content).sort();
+      const key = '0c9d6a52-3f1e-4b7a-9c2d-5e8f1a3b7c40';
+      for (const [method, route, library, headers] of [
+        ['PATCH', 'content/new', 'H5P.InteractiveBook 1.15', auth],
+        ['PATCH', 'content/new', 'H5P.Column 1.18', auth],
+        // A lower-cased machine name is another library.
+        ['PATCH', 'content/new', 'vmb.interactivebook 1.6', auth],
+        ['POST', 'generated-content', 'H5P.InteractiveBook 1.15', auth],
+        [
+          'PATCH',
+          'content/new',
+          'H5P.InteractiveBook 1.15',
+          { ...auth, 'idempotency-key': key }
+        ]
+      ]) {
+        const refused = await rawSend(
+          port,
+          method,
+          `${CORE}/api/v1/${route}`,
+          { library, params: {}, metadata: { title: 'Book' } },
+          headers
+        );
+        assert.equal(refused.status, 422, `${route} ${library}`);
+        const body = JSON.parse(refused.body);
+        assert.equal(body.code, 'rootLibraryNotAllowed');
+        assert.match(body.error, /^Only VMB\.InteractiveBook books/);
+        assert.match(body.error, /No changes were saved\.$/);
+      }
+      assert.deepEqual(fs.readdirSync(content).sort(), before);
+      // No receipt kept: the same key carries the corrected save.
+      const retried = await rawSend(
+        port,
+        'PATCH',
+        `${CORE}/api/v1/content/new`,
+        {
+          library: 'VMB.InteractiveBook 1.8',
+          params: {},
+          metadata: { title: 'Book' }
+        },
+        { ...auth, 'idempotency-key': key }
+      );
+      assert.equal(retried.status, 200, retried.body);
+      const generated = await rawSend(
+        port,
+        'POST',
+        `${CORE}/api/v1/generated-content`,
+        {
+          library: 'VMB.InteractiveBook 1.6',
+          params: {},
+          metadata: { title: 'Book' }
+        },
+        auth
+      );
+      assert.equal(generated.status, 201, generated.body);
+      // Not a library name at all stays the request's own error.
+      const invalid = await rawSend(
+        port,
+        'PATCH',
+        `${CORE}/api/v1/content/new`,
+        { library: 'VMB.InteractiveBook', params: {}, metadata: {} },
+        auth
+      );
+      assert.equal(invalid.status, 400, invalid.body);
+    },
+    { tenant }
+  );
+});
+
+test('a stored content saves on its own root or the book root, never on a third', async (t) => {
+  const { tenant } = writingTenant(t);
+  const storage = tenant.context.h5pEditor.contentStorage;
+  const { content } = tenant.context.paths;
+  const mainLibrary = (id) =>
+    JSON.parse(fs.readFileSync(path.join(content, id, 'h5p.json'), 'utf8'))
+      .mainLibrary;
+  // Stored before the rule, on the stock book.
+  await storage.addContent(
+    { title: 'Stock', mainLibrary: 'H5P.InteractiveBook' },
+    { chapters: [] },
+    { id: 'dev1' },
+    '42'
+  );
+  await storage.addContent(
+    { title: 'Stock', mainLibrary: 'H5P.InteractiveBook' },
+    { chapters: [] },
+    { id: 'dev1' },
+    '43'
+  );
+  await withHost(
+    async (port) => {
+      const save = (id, library, title) =>
+        rawSend(
+          port,
+          'PATCH',
+          `${CORE}/api/v1/content/${id}`,
+          {
+            library,
+            params: { chapters: [] },
+            // The stub storage keeps the metadata it is given as h5p.json.
+            metadata: { title, mainLibrary: library.split(' ')[0] }
+          },
+          auth
+        );
+      // Its own root, an upgraded version included.
+      for (const library of [
+        'H5P.InteractiveBook 1.15',
+        'H5P.InteractiveBook 1.16'
+      ]) {
+        const own = await save('42', library, 'Stock');
+        assert.equal(own.status, 200, own.body);
+      }
+      assert.equal(mainLibrary('42'), 'H5P.InteractiveBook');
+
+      // A third library is refused and changes nothing.
+      const third = await save('42', 'H5P.Column 1.18', 'Third');
+      assert.equal(third.status, 422, third.body);
+      assert.equal(JSON.parse(third.body).code, 'rootLibraryNotAllowed');
+      assert.match(
+        JSON.parse(third.body).error,
+        /this content is H5P\.Column\./
+      );
+      assert.equal(mainLibrary('42'), 'H5P.InteractiveBook');
+
+      // The book root is always accepted, and then the content is a book.
+      const moved = await save('43', 'VMB.InteractiveBook 1.8', 'Book');
+      assert.equal(moved.status, 200, moved.body);
+      assert.equal(mainLibrary('43'), 'VMB.InteractiveBook');
+      const back = await save('43', 'H5P.InteractiveBook 1.15', 'Back');
+      assert.equal(back.status, 422, back.body);
+      assert.equal(mainLibrary('43'), 'VMB.InteractiveBook');
+
+      // An unknown id is still the content-not-found answer.
+      const missing = await save('99', 'H5P.InteractiveBook 1.15', 'Gone');
+      assert.equal(missing.status, 404, missing.body);
+      assert.equal(JSON.parse(missing.body).code, 'content-not-found');
+    },
+    { tenant }
+  );
+});
+
 test('new and stored edit models expose the configured book and per-file limits', async (t) => {
   withEnv(t, {
     H5P_HOST_MAX_BOOK_BYTES: '1000',
@@ -211,7 +386,7 @@ test('new and stored edit models expose the configured book and per-file limits'
         port,
         'PATCH',
         `${CORE}/api/v1/content/new`,
-        { library: 'H5P.Column 1.18', params: {}, metadata: { title: 'Book' } },
+        { library: BOOK, params: {}, metadata: { title: 'Book' } },
         auth
       );
       assert.equal(created.status, 200, created.body);
@@ -555,7 +730,7 @@ test('readiness reports provisioning state; health only reports liveness', async
     const body = JSON.parse(ready.body);
     assert.equal(body.libraryCount, 144);
     // The embedder compares this with the version it was built against.
-    assert.equal(body.contractVersion, 11);
+    assert.equal(body.contractVersion, 12);
     // No H5P_HOST_ALLOWED_PARENTS configured: `frame-ancestors 'self'` only.
     assert.deepEqual(body.allowedParents, []);
   });
@@ -775,7 +950,7 @@ test('the editor save takes the flat body shape and reports the size delta', asy
         'PATCH',
         `${CORE}/api/v1/content/new`,
         {
-          library: 'H5P.Column 1.18',
+          library: BOOK,
           params: { content: 'x'.repeat(100) },
           metadata: { title: 'Book' }
         },
@@ -798,7 +973,7 @@ test('the editor save takes the flat body shape and reports the size delta', asy
         'PATCH',
         `${CORE}/api/v1/content/${first.contentId}`,
         {
-          library: 'H5P.Column 1.18',
+          library: BOOK,
           params: { content: 'x' },
           metadata: { title: 'Book' }
         },
@@ -846,14 +1021,14 @@ test('an editor save or a generation gives a new book an id that later saves kee
             port,
             'PATCH',
             `${CORE}/api/v1/content/${target}`,
-            { library: 'H5P.Column 1.18', params: {}, metadata },
+            { library: BOOK, params: {}, metadata },
             auth
           )
         : await rawSend(
             port,
             'POST',
             `${CORE}/api/v1/generated-content`,
-            { library: 'H5P.Column 1.18', params: {}, metadata },
+            { library: BOOK, params: {}, metadata },
             auth
           );
     assert.ok(response.status < 300, response.body);
@@ -929,7 +1104,7 @@ test('an editor save or a generation gives a new book an id that later saves kee
           'PATCH',
           `${CORE}/api/v1/content/${target}`,
           {
-            library: 'H5P.Column 1.18',
+            library: BOOK,
             params: {},
             metadata: { title: 'Book', authorComments: 'x'.repeat(length) }
           },
@@ -960,7 +1135,7 @@ test('an editor save or a generation gives a new book an id that later saves kee
         'PATCH',
         `${CORE}/api/v1/content/42`,
         {
-          library: 'H5P.Column 1.18',
+          library: BOOK,
           params: {},
           metadata: { title: 'Old', authorComments: 'x'.repeat(4959) }
         },
@@ -1001,7 +1176,7 @@ test('a replayed editor save of a book without an id answers the id it gave the 
           'PATCH',
           `${CORE}/api/v1/content/42`,
           {
-            library: 'H5P.Column 1.18',
+            library: BOOK,
             params: {},
             metadata: { title: 'Old' }
           },
@@ -1172,7 +1347,7 @@ test('the edit model and the save answer carry the stored book id', async (t) =>
         'PATCH',
         `${CORE}/api/v1/content/new`,
         {
-          library: 'H5P.Column 1.18',
+          library: BOOK,
           params: {},
           metadata: {
             title: 'Book',
@@ -1201,7 +1376,7 @@ test('the edit model and the save answer carry the stored book id', async (t) =>
         'PATCH',
         `${CORE}/api/v1/content/${answer.contentId}`,
         {
-          library: 'H5P.Column 1.18',
+          library: BOOK,
           params: {},
           metadata: { title: 'Book', authorComments: '@id=a; @id=b;' }
         },
@@ -1280,7 +1455,7 @@ test('the content listing dates an item by its content.json, which every save re
         'PATCH',
         `${CORE}/api/v1/content/new`,
         {
-          library: 'H5P.Column 1.18',
+          library: BOOK,
           params: { content: 'x' },
           metadata: { title: 'Dated' }
         },
@@ -1326,7 +1501,7 @@ test('a listing never observes the gap between the two publication renames', asy
         'PATCH',
         `${CORE}/api/v1/content/7`,
         {
-          library: 'H5P.Column 1.18',
+          library: BOOK,
           params: {},
           metadata: { title: 'After' }
         },
@@ -1402,7 +1577,7 @@ test('a crafted image upload is refused before the GPL router runs', async () =>
 
 test('both save endpoints reject malformed flat payloads before calling H5P', async () => {
   await withHost(async (port) => {
-    const valid = { library: 'H5P.Column 1.18', params: {}, metadata: {} };
+    const valid = { library: BOOK, params: {}, metadata: {} };
     const invalid = [
       null,
       [],
@@ -1597,8 +1772,8 @@ test('the download route packages content and streams it as an attachment', asyn
   const dir = path.join(root, 'content', '1');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'content.json'), '{}');
-  // The package is built in the OS temp directory, which every local user
-  // can list: the file holding a tenant's content must be the owner's alone.
+  // The package is built in a temp file: the file holding a tenant's
+  // content must be the owner's alone.
   let tempMode;
   const originalExport = tenant.context.h5pEditor.exportContent;
   tenant.context.h5pEditor.exportContent = async (id, stream) => {
@@ -1661,10 +1836,18 @@ for (const [code, exporterAlsoFails] of [
           `${CORE}/api/v1/content/1/download`,
           auth
         );
-        assert.equal(failed.status, 500, failed.body);
-        assert.deepEqual(JSON.parse(failed.body), {
-          error: 'Editor service request failed.'
-        });
+        // A full volume is the staging refusal (a 503 to retry later);
+        // another disk failure is the host's own, masked.
+        if (code === 'ENOSPC') {
+          assert.equal(failed.status, 503, failed.body);
+          assert.equal(JSON.parse(failed.body).code, 'editor-staging-busy');
+          assert.equal(failed.headers['retry-after'], '120');
+        } else {
+          assert.equal(failed.status, 500, failed.body);
+          assert.deepEqual(JSON.parse(failed.body), {
+            error: 'Editor service request failed.'
+          });
+        }
         assert.equal(
           fs.existsSync(failedFile),
           false,
@@ -1697,6 +1880,9 @@ test('an unknown content id answers a uniform 404 without h5p-server internals',
         ['GET', 'content/404/edit'],
         ['GET', 'content/404/render'],
         ['GET', 'content/404/download'],
+        ['GET', 'content/404/metadata'],
+        ['GET', 'content/404/publication-preflight'],
+        ['GET', 'content/404/source-snapshot'],
         ['DELETE', 'content/404']
       ];
       for (const [method, suffix] of attempts) {
@@ -1711,10 +1897,132 @@ test('an unknown content id answers a uniform 404 without h5p-server internals',
         );
         assert.deepEqual(
           JSON.parse(response.body),
-          { error: 'Content not found.', detail: 'Content not found.' },
+          {
+            error: 'Content not found.',
+            code: 'content-not-found',
+            detail: 'Content not found.'
+          },
           `${method} ${suffix} must not echo the internal error id`
         );
       }
+    },
+    { tenant }
+  );
+});
+
+// What the embedder settles a deletion by (docs/USAGE.md, the `DELETE
+// /api/v1/content/:contentId` item): a JSON object with a numeric
+// `removedBytes` is a deletion made, also when its key is replayed after a
+// lost answer; a 404 whose `code` is `content-not-found` (its `error` stays
+// exactly `Content not found.`) is a deletion already made. The 404 of a path
+// that is no route of the host says `Not found.` and carries no `code`, and
+// must stay so: an embedder calling under a wrong prefix would otherwise take
+// every live book for gone.
+test('a delete answers removedBytes, again on a replay of its key, and its 404 carries the content-not-found code an unknown route does not', async (t) => {
+  const { tenant } = writingTenant(t);
+  await withHost(
+    async (port) => {
+      const created = await rawSend(
+        port,
+        'PATCH',
+        `${CORE}/api/v1/content/new`,
+        {
+          library: BOOK,
+          params: { content: 'x' },
+          metadata: { title: 'Book' }
+        },
+        auth
+      );
+      assert.equal(created.status, 200, created.body);
+      const { contentId } = JSON.parse(created.body);
+      const remove = (target, key = crypto.randomUUID()) =>
+        rawSend(
+          port,
+          'DELETE',
+          target,
+          {},
+          { ...auth, 'idempotency-key': key }
+        );
+
+      for (const target of [
+        // A mistyped route inside the host's namespace,
+        `${CORE}/api/v1/contents/${contentId}`,
+        `${CORE}/api/v1/content/${contentId}/no-such-action`,
+        // and the right route under another prefix than the host's.
+        `/api/v1/content/${contentId}`,
+        `/another-prefix/api/v1/content/${contentId}`
+      ]) {
+        const unknown = await remove(target);
+        assert.equal(unknown.status, 404, `${target}: ${unknown.body}`);
+        assert.equal(
+          JSON.parse(unknown.body).error,
+          'Not found.',
+          `${target}: an unknown route must not read as missing content`
+        );
+        assert.equal(
+          Object.hasOwn(JSON.parse(unknown.body), 'code'),
+          false,
+          `${target}: an unknown route carries no code`
+        );
+      }
+      assert.deepEqual(fs.readdirSync(tenant.context.paths.content), [
+        contentId
+      ]);
+
+      const key = crypto.randomUUID();
+      const target = `${CORE}/api/v1/content/${contentId}`;
+      const removed = await remove(target, key);
+      assert.equal(removed.status, 200, removed.body);
+      const result = JSON.parse(removed.body);
+      assert.equal(typeof result.removedBytes, 'number', removed.body);
+      assert.ok(result.removedBytes > 0, removed.body);
+      assert.deepEqual(fs.readdirSync(tenant.context.paths.content), []);
+
+      const replay = await remove(target, key);
+      assert.equal(replay.status, 200, replay.body);
+      assert.deepEqual(
+        JSON.parse(replay.body),
+        result,
+        'a replayed key repeats the recorded answer, removedBytes included'
+      );
+      // The record of an acknowledged operation is moved aside and still
+      // answers a replay, and asking for a source snapshot adds nothing to
+      // the answer of a deletion — neither may cost it `removedBytes`.
+      const ack = await rawSend(
+        port,
+        'POST',
+        `${CORE}/api/v1/operations/${result.operationId}/ack`,
+        {},
+        auth
+      );
+      assert.equal(ack.status, 200, ack.body);
+      for (const extra of [{}, { 'x-source-snapshot': 'want' }]) {
+        const acked = await rawSend(
+          port,
+          'DELETE',
+          target,
+          {},
+          { ...auth, ...extra, 'idempotency-key': key }
+        );
+        assert.equal(acked.status, 200, acked.body);
+        assert.deepEqual(
+          JSON.parse(acked.body),
+          result,
+          `after the ack, with ${JSON.stringify(extra)}`
+        );
+      }
+
+      // Another operation on the content that is gone, as an embedder that
+      // never learned of the deletion sends it.
+      const gone = await remove(target);
+      assert.equal(gone.status, 404, gone.body);
+      const refusal = JSON.parse(gone.body);
+      assert.equal(refusal.error, 'Content not found.');
+      assert.equal(
+        refusal.code,
+        'content-not-found',
+        'the embedder tells this refusal by its code'
+      );
     },
     { tenant }
   );
@@ -1735,7 +2043,7 @@ test('a save whose size measurement fails publishes nothing, so a retry adds no 
     return original(filename, ...args);
   });
   const body = {
-    library: 'H5P.Column 1.18',
+    library: BOOK,
     params: { content: 'x' },
     metadata: { title: 'Book' }
   };
@@ -1898,7 +2206,7 @@ test('mutations and listings wait per tenant while chrome remains available', as
     return save(...args);
   };
   const body = {
-    library: 'H5P.Column 1.18',
+    library: BOOK,
     params: { content: 'x' },
     metadata: { title: 'Book' }
   };
@@ -1984,7 +2292,7 @@ test('a mutation that waits too long for its turn is refused rather than hung', 
     return save(...args);
   };
   const body = {
-    library: 'H5P.Column 1.18',
+    library: BOOK,
     params: { content: 'x' },
     metadata: { title: 'Book' }
   };
@@ -2036,7 +2344,7 @@ test('a mutation that waits too long for its turn is refused rather than hung', 
 test('a completed write is pending until it is acknowledged', async (t) => {
   const { dataRoot, root, tenant } = writingTenant(t);
   const body = {
-    library: 'H5P.Column 1.18',
+    library: BOOK,
     params: { content: 'x' },
     metadata: { title: 'Book' }
   };
@@ -2114,7 +2422,7 @@ test('the ack settles under the content lock, so a sweep cannot delete the recei
   const content = path.join(root, 'content');
   withEnv(t, { H5P_HOST_MUTATION_WAIT_MS: '200' });
   const body = {
-    library: 'H5P.Column 1.18',
+    library: BOOK,
     params: { content: 'x' },
     metadata: { title: 'Book' }
   };
@@ -2176,7 +2484,7 @@ test('the same idempotency key answers once and writes once', async (t) => {
   const { tenant } = writingTenant(t);
   const key = '1b4e28ba-2fa1-11d2-883f-0016d3cca427';
   const body = {
-    library: 'H5P.Column 1.18',
+    library: BOOK,
     params: { content: 'x' },
     metadata: { title: 'Book' }
   };
@@ -2287,7 +2595,7 @@ test('an operation that has not completed can be neither read nor acknowledged',
 test('the usage reason is an allowlist, and the byte allowance a number', async (t) => {
   const { tenant } = writingTenant(t);
   const body = {
-    library: 'H5P.Column 1.18',
+    library: BOOK,
     params: { content: 'x' },
     metadata: { title: 'Book' }
   };
@@ -2345,7 +2653,7 @@ test('the usage reason is an allowlist, and the byte allowance a number', async 
 test('an empty If-Match refuses saves and deletes without changing stored content', async (t) => {
   const { tenant } = writingTenant(t);
   const body = {
-    library: 'H5P.Column 1.18',
+    library: BOOK,
     params: { content: 'original' },
     metadata: { title: 'Book' }
   };
@@ -2399,7 +2707,7 @@ test('an empty If-Match refuses saves and deletes without changing stored conten
 test('a save is refused when the content changed since the revision it matched', async (t) => {
   const { tenant } = writingTenant(t);
   const body = {
-    library: 'H5P.Column 1.18',
+    library: BOOK,
     params: { content: 'x' },
     metadata: { title: 'Book' }
   };
@@ -2478,7 +2786,7 @@ test('the edit model lists the library versions it uses that are not installed, 
         'PATCH',
         `${CORE}/api/v1/content/new`,
         {
-          library: 'H5P.Column 1.18',
+          library: BOOK,
           params: { content: 'x' },
           metadata: { title: 'Book' }
         },
@@ -2623,7 +2931,7 @@ test('the edit model lists installed versions that the installed container no lo
         port,
         'PATCH',
         `${CORE}/api/v1/content/new`,
-        { library: 'H5P.Book 1.2', params: {}, metadata: { title: 'Book' } },
+        { library: BOOK, params: {}, metadata: { title: 'Book' } },
         auth
       );
       const { contentId } = JSON.parse(created.body);
@@ -2700,7 +3008,7 @@ test('an edit model whose library semantics cannot be read fails instead of skip
         port,
         'PATCH',
         `${CORE}/api/v1/content/new`,
-        { library: 'H5P.Column 1.6', params: {}, metadata: { title: 'C' } },
+        { library: BOOK, params: {}, metadata: { title: 'C' } },
         auth
       );
       const { contentId } = JSON.parse(created.body);
@@ -2759,7 +3067,7 @@ test('a version both missing and no longer accepted is listed once, as missing',
         port,
         'PATCH',
         `${CORE}/api/v1/content/new`,
-        { library: 'H5P.Column 1.6', params: {}, metadata: { title: 'C' } },
+        { library: BOOK, params: {}, metadata: { title: 'C' } },
         auth
       );
       const { contentId } = JSON.parse(created.body);
@@ -2816,7 +3124,7 @@ test('the edit model offers a newer installed version of the main library only f
         port,
         'PATCH',
         `${CORE}/api/v1/content/new`,
-        { library: 'H5P.Text 1.0', params: {}, metadata: { title: 'Book' } },
+        { library: BOOK, params: {}, metadata: { title: 'Book' } },
         auth
       );
       const { contentId } = JSON.parse(created.body);
@@ -2897,10 +3205,22 @@ test('authenticated readiness reports the contract without the library path', as
     assert.equal(response.status, 200, response.body);
     assert.deepEqual(JSON.parse(response.body), {
       status: 'ready',
-      contractVersion: 11,
+      contractVersion: 12,
       libraryCount: 144,
       storageWritable: true,
-      allowedParents: []
+      allowedParents: [],
+      publication: {
+        snapshotPolicyVersion: 2,
+        fingerprintPolicyVersion: 2,
+        archiveReadPolicyVersion: 1,
+        exportTimeoutMs: 300000
+      },
+      source: {
+        snapshotPolicyVersion: 2,
+        libraryManifestVersion: 2,
+        saveStreamVersion: 1,
+        snapshotTimeoutMs: 300000
+      }
     });
   });
 });
@@ -3009,7 +3329,7 @@ test('a nested library the container filtered out is refused, and nothing is sav
     );
   const supported = { library: 'H5P.Text 1.1', params: { text: 'ok' } };
   const body = {
-    library: 'H5P.Column 1.18',
+    library: BOOK,
     metadata: { title: 'Book' },
     params: {
       content: [
@@ -3129,7 +3449,7 @@ test('a package imported over existing content keeps its id and replaces it', as
         'PATCH',
         `${CORE}/api/v1/content/new`,
         {
-          library: 'H5P.Column 1.18',
+          library: BOOK,
           params: v1.parameters,
           metadata: v1.metadata
         },
@@ -3505,7 +3825,7 @@ test('a save body nested too deeply is refused before any transaction starts', a
   for (let level = 0; level < 300; level += 1) {
     params = { child: { library: 'H5P.Text 1.1', params } };
   }
-  const body = { library: 'H5P.Column 1.18', params, metadata: {} };
+  const body = { library: BOOK, params, metadata: {} };
   await withHost(
     async (port) => {
       for (const [method, route] of [

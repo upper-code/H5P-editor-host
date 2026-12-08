@@ -17,6 +17,8 @@ test('mapContentNotFound rewrites a 404 into a clean HostError', () => {
   assert.ok(mapped instanceof HostError);
   assert.equal(mapped.statusCode, 404);
   assert.equal(mapped.message, 'Content not found.');
+  // What the embedder branches on (docs/USAGE.md).
+  assert.equal(mapped.code, 'content-not-found');
 });
 
 test('mapContentNotFound leaves non-404 errors untouched', () => {

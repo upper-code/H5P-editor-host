@@ -1,0 +1,352 @@
+{
+  "schema": 1,
+  "fingerprintPolicyVersion": 2,
+  "about": "The canonical form of h5p.json and the archive fingerprint of docs/plan-r2-book-storage.md §5 (DistributorApp ArchiveFingerprint, policy 2). Shared verbatim with the editor host (stage E). 'canonicalH5pJson': 'input' is the text of an h5p.json (a leading U+FEFF is a UTF-8 BOM), 'canonical' its canonical form, whose UTF-8 bytes have 'canonicalBytes' length and 'canonicalSha256'. Rules: object keys sorted by UTF-16 code units, recursively; array order kept; number tokens exactly as written in the source; true/false/null literal; strings escaped as ECMAScript JSON.stringify does (\\\" \\\\ \\b \\t \\n \\f \\r, other U+0000-U+001F as lower-case \\u00xx, nothing else); in the root 'changes' array every export service entry (exactly the keys date, author, log; author 'Catalogue export'; date dd-mm-yy h:mm:ss; log exactly one '@version=<v>;') is removed, and an empty or emptied 'changes' is left out; no whitespace. 'invalidH5pJson': refused (the package is invalid). 'fingerprints': 'files' are the entries of a package as UTF-8 text (a name ending in '/' is a directory entry); the fingerprint is 'fp2:' + hex SHA-256 of the UTF-8 lines '<path>\\t<size>\\t<hex sha256 of the bytes>\\n' sorted by path (UTF-16 code units), over every file except exactly content/content.json and directory entries, h5p.json by its canonical bytes. Policy 2 also removes version markers ('version markers:' cases): after the service entries are removed, in every element of the root 'changes' array that is an object, a 'log' whose value is a string is written as that string - the decoded JSON value, never the source text - without every match of the regular expression /@version=[^;]*;/g: a global, case-sensitive replacement by the empty string, matches found left to right without overlap ('[^;]' matches a line break too), the result not scanned again, a marker without its ';' kept. Nothing else changes: an entry whose log becomes empty stays (and 'changes' with it); a log that is not a string, an element that is not an object, a 'log' nested deeper and a non-array 'changes' are written as they are. fp1 data is immutable and needs a new base series on the next full publish.",
+  "canonicalH5pJson": [
+    {
+      "name": "keys sorted recursively, arrays kept in order",
+      "input": "{\"b\":1,\"a\":{\"d\":[3,1,2],\"c\":true},\"A\":null}",
+      "canonical": "{\"A\":null,\"a\":{\"c\":true,\"d\":[3,1,2]},\"b\":1}",
+      "canonicalBytes": 43,
+      "canonicalSha256": "a99f87f14fc2c1a5bcd103890f58851029674f7493cfcb2fc58430d62a898211"
+    },
+    {
+      "name": "keys sorted by UTF-16 code units (an astral character before U+FF01)",
+      "input": "{\"！\":1,\"\uD83D\uDE00\":2,\"é\":3,\"z\":4,\"Z\":5}",
+      "canonical": "{\"Z\":5,\"z\":4,\"é\":3,\"\uD83D\uDE00\":2,\"！\":1}",
+      "canonicalBytes": 37,
+      "canonicalSha256": "4e70e7d592e15f46905c9900fff249927b1218c3fcb971a2279dcd6d1822692f"
+    },
+    {
+      "name": "number tokens exactly as written",
+      "input": "{\"a\":1.0,\"b\":-0,\"c\":1e3,\"d\":1.50,\"e\":10,\"f\":-2.5E-7,\"g\":12345678901234567890}",
+      "canonical": "{\"a\":1.0,\"b\":-0,\"c\":1e3,\"d\":1.50,\"e\":10,\"f\":-2.5E-7,\"g\":12345678901234567890}",
+      "canonicalBytes": 77,
+      "canonicalSha256": "5954208ab7267c4a6cf4904485b3ce15d3bf246272783f6bd85a4fd097daa91c"
+    },
+    {
+      "name": "non-ASCII written raw: Cyrillic, Georgian, emoji, NBSP, U+2028, U+2029",
+      "input": "{\"title\":\"\\u041a\\u043b\\u044e\\u0447 \\u10e1 \\ud83d\\ude00 a\\u00a0b \\u2028 \\u2029\"}",
+      "canonical": "{\"title\":\"Ключ ს \uD83D\uDE00 a\u00A0b \u2028 \u2029\"}",
+      "canonicalBytes": 42,
+      "canonicalSha256": "14192833240cf1c7fb93ed6673fb398a6e878863ea77182685d51bd4906230d1"
+    },
+    {
+      "name": "the same characters given raw",
+      "input": "{\"title\":\"Ключ ს \uD83D\uDE00 a\u00A0b \u2028 \u2029\"}",
+      "canonical": "{\"title\":\"Ключ ს \uD83D\uDE00 a\u00A0b \u2028 \u2029\"}",
+      "canonicalBytes": 42,
+      "canonicalSha256": "14192833240cf1c7fb93ed6673fb398a6e878863ea77182685d51bd4906230d1"
+    },
+    {
+      "name": "control characters: short escapes and lower-case \\u00XX; quote and backslash; a solidus unescaped",
+      "input": "{\"s\":\"\\u0001\\u001F\\u007f\\b\\t\\n\\f\\r\\\"\\\\\\/\"}",
+      "canonical": "{\"s\":\"\\u0001\\u001f\u007F\\b\\t\\n\\f\\r\\\"\\\\/\"}",
+      "canonicalBytes": 36,
+      "canonicalSha256": "2d508d663410c34a51a0ec16786ef5877000832f3425801205fc4d561d65cb57"
+    },
+    {
+      "name": "an escaped ASCII letter is written plain",
+      "input": "{\"s\":\"\\u0041\\u0062\"}",
+      "canonical": "{\"s\":\"Ab\"}",
+      "canonicalBytes": 10,
+      "canonicalSha256": "87a1ce2a6e1139cacb3647af4b2f2386563f3424dc060ff06d254b5e0685c3b1"
+    },
+    {
+      "name": "a changes array of only the export service entry is dropped",
+      "input": "{\"title\":\"x\",\"changes\":[{\"date\":\"01-02-26 10:00:00\",\"author\":\"Catalogue export\",\"log\":\"@version=1.2.3;\"}]}",
+      "canonical": "{\"title\":\"x\"}",
+      "canonicalBytes": 13,
+      "canonicalSha256": "27503c8b55d6cdd9256053d7f84ead30d502467a1ed11f64071aa34c3a1d0e25"
+    },
+    {
+      "name": "an empty changes array is dropped",
+      "input": "{\"changes\":[],\"title\":\"x\"}",
+      "canonical": "{\"title\":\"x\"}",
+      "canonicalBytes": 13,
+      "canonicalSha256": "27503c8b55d6cdd9256053d7f84ead30d502467a1ed11f64071aa34c3a1d0e25"
+    },
+    {
+      "name": "author entries stay, the service entry goes",
+      "input": "{\"changes\":[{\"date\":\"01-02-26 10:00:00\",\"author\":\"Ann\",\"log\":\"Fixed\"},{\"date\":\"01-02-26 10:00:00\",\"author\":\"Catalogue export\",\"log\":\"@version=1.2.3;\"}]}",
+      "canonical": "{\"changes\":[{\"author\":\"Ann\",\"date\":\"01-02-26 10:00:00\",\"log\":\"Fixed\"}]}",
+      "canonicalBytes": 71,
+      "canonicalSha256": "4277f8801ff73cfa46b8d84ab16264baee2c0f735b111d8c40b9a9f35ea702eb"
+    },
+    {
+      "name": "an entry with a fourth key is an author entry",
+      "input": "{\"changes\":[{\"date\":\"01-02-26 10:00:00\",\"author\":\"Catalogue export\",\"log\":\"@version=1.0;\",\"extra\":1}]}",
+      "canonical": "{\"changes\":[{\"author\":\"Catalogue export\",\"date\":\"01-02-26 10:00:00\",\"extra\":1,\"log\":\"\"}]}",
+      "canonicalBytes": 89,
+      "canonicalSha256": "6fbf1870fcacfed39a535d9e9ecdd3ce5c425875b14e2a3ae7c3d2f54982cd98"
+    },
+    {
+      "name": "an entry with another author is an author entry",
+      "input": "{\"changes\":[{\"date\":\"01-02-26 10:00:00\",\"author\":\"Ann\",\"log\":\"@version=1.0;\"}]}",
+      "canonical": "{\"changes\":[{\"author\":\"Ann\",\"date\":\"01-02-26 10:00:00\",\"log\":\"\"}]}",
+      "canonicalBytes": 66,
+      "canonicalSha256": "3d4cc08aa6da04406808c9dee90eaa46aa162b8f4e9f003d61e45277ae7be261"
+    },
+    {
+      "name": "a log with two declarations is an author entry",
+      "input": "{\"changes\":[{\"date\":\"01-02-26 10:00:00\",\"author\":\"Catalogue export\",\"log\":\"@version=1.0;@version=2.0;\"}]}",
+      "canonical": "{\"changes\":[{\"author\":\"Catalogue export\",\"date\":\"01-02-26 10:00:00\",\"log\":\"\"}]}",
+      "canonicalBytes": 79,
+      "canonicalSha256": "ea39dae136538eef206c75a6702434f852c02f0d7924a6cc4a27c3d96ca0e765"
+    },
+    {
+      "name": "a non-array changes is kept as it is",
+      "input": "{\"changes\":\"x\"}",
+      "canonical": "{\"changes\":\"x\"}",
+      "canonicalBytes": 15,
+      "canonicalSha256": "bb4e8edf5b2e493a1bf06b7108b14561f9739f9880d1c6f83b06537d64c8c9c0"
+    },
+    {
+      "name": "only the root changes is normalized",
+      "input": "{\"x\":{\"changes\":[{\"date\":\"01-02-26 10:00:00\",\"author\":\"Catalogue export\",\"log\":\"@version=1.2.3;\"}]}}",
+      "canonical": "{\"x\":{\"changes\":[{\"author\":\"Catalogue export\",\"date\":\"01-02-26 10:00:00\",\"log\":\"@version=1.2.3;\"}]}}",
+      "canonicalBytes": 100,
+      "canonicalSha256": "21ce5504e583d5fff5b8b49f2c8b4db50e0c48708b2c6a76f894fab619ab341f"
+    },
+    {
+      "name": "a BOM and whitespace are not part of the form",
+      "input": "\uFEFF{ \"b\" : 2 ,\n\t\"a\" : 1 }\n",
+      "canonical": "{\"a\":1,\"b\":2}",
+      "canonicalBytes": 13,
+      "canonicalSha256": "43258cff783fe7036d8a43033f830adfc60ec037382473548ac742b888292777"
+    },
+    {
+      "name": "preloadedDependencies keep their order",
+      "input": "{\"preloadedDependencies\":[{\"machineName\":\"H5P.Column\",\"majorVersion\":1,\"minorVersion\":17},{\"machineName\":\"FontAwesome\",\"majorVersion\":4,\"minorVersion\":5}],\"mainLibrary\":\"H5P.Column\"}",
+      "canonical": "{\"mainLibrary\":\"H5P.Column\",\"preloadedDependencies\":[{\"machineName\":\"H5P.Column\",\"majorVersion\":1,\"minorVersion\":17},{\"machineName\":\"FontAwesome\",\"majorVersion\":4,\"minorVersion\":5}]}",
+      "canonicalBytes": 182,
+      "canonicalSha256": "255b10a05ddb9c5e71b851d814d31e24b957fb204e24c0d831c9f06f50283376"
+    },
+    {
+      "name": "empty object and array, nested",
+      "input": "{\"a\":{},\"b\":[],\"c\":[{}],\"d\":[[]]}",
+      "canonical": "{\"a\":{},\"b\":[],\"c\":[{}],\"d\":[[]]}",
+      "canonicalBytes": 33,
+      "canonicalSha256": "f9f9cf5643a2a3c4f70881160e391d99598bdbf9a1a1306960d36760bd1ec737"
+    },
+    {
+      "name": "a changes entry nested deeper than 64 (up to the shared limit of 256) is an author entry, kept",
+      "input": "{\"title\":\"Deep changelog\",\"changes\":[{\"log\":\"nested author data\",\"author\":\"A\",\"data\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}]}",
+      "canonical": "{\"changes\":[{\"author\":\"A\",\"data\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],\"log\":\"nested author data\"}],\"title\":\"Deep changelog\"}",
+      "canonicalBytes": 329,
+      "canonicalSha256": "bffe5746973a95d8fb7462f6c3b253dd665112fa1d78e6d387649fc1c343ec1a"
+    },
+    {
+      "name": "the shared depth limit: a document exactly 256 levels deep is read",
+      "input": "{\"title\":\"Depth limit\",\"changes\":[{\"log\":\"author data at the limit\",\"author\":\"A\",\"data\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}]}",
+      "canonical": "{\"changes\":[{\"author\":\"A\",\"data\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],\"log\":\"author data at the limit\"}],\"title\":\"Depth limit\"}",
+      "canonicalBytes": 598,
+      "canonicalSha256": "5629db2c8f3cb42017a447a6aede831369b3aaf51c33628023c435d8eeb26038"
+    },
+    {
+      "name": "author text and nested logs survive version marker normalization",
+      "input": "{\"changes\":[{\"author\":\"Ann\",\"log\":\"text @version=1.4.3; end @version=2.0;\",\"other\":{\"log\":\"@version=keep;\"}}],\"log\":\"@version=also-kept;\"}",
+      "canonical": "{\"changes\":[{\"author\":\"Ann\",\"log\":\"text  end \",\"other\":{\"log\":\"@version=keep;\"}}],\"log\":\"@version=also-kept;\"}",
+      "canonicalBytes": 110,
+      "canonicalSha256": "3f5c198906916384e7f076cde3b6abf673db592623a0d441c5fe9988291d6f0e"
+    },
+    {
+      "name": "version markers: a marker without its ';' stays whole, also after a removed complete marker",
+      "input": "{\"changes\":[{\"author\":\"Ann\",\"log\":\"a @version=1; b @version=2\"},{\"author\":\"Ann\",\"log\":\"@version=1\"}]}",
+      "canonical": "{\"changes\":[{\"author\":\"Ann\",\"log\":\"a  b @version=2\"},{\"author\":\"Ann\",\"log\":\"@version=1\"}]}",
+      "canonicalBytes": 90,
+      "canonicalSha256": "a7fa277b267fc85f3f0d46417ac80e9318ceed0117ed4ca89d6cc0b97dd2fafb"
+    },
+    {
+      "name": "version markers: a marker runs from the first '@version=' to the first ';', an inner '@version=' included",
+      "input": "{\"changes\":[{\"author\":\"Ann\",\"log\":\"x @version=prefix@version=2; y\"}]}",
+      "canonical": "{\"changes\":[{\"author\":\"Ann\",\"log\":\"x  y\"}]}",
+      "canonicalBytes": 43,
+      "canonicalSha256": "dff94afb7e6ca4c799461f8716d52155a803fe2cdfe0c172699a429cd5ed28d0"
+    },
+    {
+      "name": "version markers: the result is not scanned again, a marker formed by the removal stays",
+      "input": "{\"changes\":[{\"author\":\"Ann\",\"log\":\"@ver@version=1;sion=2;\"}]}",
+      "canonical": "{\"changes\":[{\"author\":\"Ann\",\"log\":\"@version=2;\"}]}",
+      "canonicalBytes": 50,
+      "canonicalSha256": "972d82e267e9b373e8dd86582fa44ce00f26ff488fbe8c358ea5fe203abd4965"
+    },
+    {
+      "name": "version markers: an empty marker goes; '=' and a line break inside a marker do not end it",
+      "input": "{\"changes\":[{\"author\":\"Ann\",\"log\":\"a @version=; b\"},{\"author\":\"Ann\",\"log\":\"left @version=a\\nb; right\"},{\"author\":\"Ann\",\"log\":\"@version=1=2;x\"}]}",
+      "canonical": "{\"changes\":[{\"author\":\"Ann\",\"log\":\"a  b\"},{\"author\":\"Ann\",\"log\":\"left  right\"},{\"author\":\"Ann\",\"log\":\"x\"}]}",
+      "canonicalBytes": 107,
+      "canonicalSha256": "bbf949c249a6470f45c3da378031ac2d7b5670b6e3d581120e0d04a126e4d73f"
+    },
+    {
+      "name": "version markers: the match is ordinal and case-sensitive",
+      "input": "{\"changes\":[{\"author\":\"Ann\",\"log\":\"@Version=1; @VERSION=2; @version =3; @version=4;\"}]}",
+      "canonical": "{\"changes\":[{\"author\":\"Ann\",\"log\":\"@Version=1; @VERSION=2; @version =3; \"}]}",
+      "canonicalBytes": 76,
+      "canonicalSha256": "75d5aec6283f78a4c5ec120f521f175d437da62a665f0309f01a77cfa87375e5"
+    },
+    {
+      "name": "version markers: matched in the decoded string, so \\u escapes of the source count",
+      "input": "{\"changes\":[{\"author\":\"Ann\",\"log\":\"\\u0040version=1\\u003b tail\"},{\"author\":\"Ann\",\"log\":\"@versio\\u006e=2;\"}]}",
+      "canonical": "{\"changes\":[{\"author\":\"Ann\",\"log\":\" tail\"},{\"author\":\"Ann\",\"log\":\"\"}]}",
+      "canonicalBytes": 70,
+      "canonicalSha256": "b0c44f1d0142d3f68b782f3d00c58d990cdeb8323cd0c65d6510576ee2a4c41b"
+    },
+    {
+      "name": "version markers: a log that is not a string is written as it is",
+      "input": "{\"changes\":[{\"author\":\"Ann\",\"log\":null},{\"author\":\"Ann\",\"log\":7},{\"author\":\"Ann\",\"log\":{\"log\":\"@version=1;\"}},{\"author\":\"Ann\",\"log\":[\"@version=1;\"]}]}",
+      "canonical": "{\"changes\":[{\"author\":\"Ann\",\"log\":null},{\"author\":\"Ann\",\"log\":7},{\"author\":\"Ann\",\"log\":{\"log\":\"@version=1;\"}},{\"author\":\"Ann\",\"log\":[\"@version=1;\"]}]}",
+      "canonicalBytes": 150,
+      "canonicalSha256": "7c92682b1ae6f2221f76ba694152c6d711e5ae4d9fd3c6f10ca2b5afe88f44e4"
+    },
+    {
+      "name": "version markers: a changes element that is not an object is written as it is",
+      "input": "{\"changes\":[\"@version=1;\",[{\"log\":\"@version=1;\"}],5]}",
+      "canonical": "{\"changes\":[\"@version=1;\",[{\"log\":\"@version=1;\"}],5]}",
+      "canonicalBytes": 53,
+      "canonicalSha256": "ae6ad52cd492e79436aaaf45abec535defb87e0d27b6efadbf538ae49b57e6f0"
+    },
+    {
+      "name": "version markers: an entry that only resembles the service entry (another date form, an empty version, a second '=') stays an author entry, its log cleaned",
+      "input": "{\"changes\":[{\"date\":\"2026-02-01 10:00:00\",\"author\":\"Catalogue export\",\"log\":\"@version=1.2.3;\"},{\"date\":\"01-02-26 10:00:00\",\"author\":\"Catalogue export\",\"log\":\"@version=;\"},{\"date\":\"01-02-26 10:00:00\",\"author\":\"Catalogue export\",\"log\":\"@version=1=2;\"}]}",
+      "canonical": "{\"changes\":[{\"author\":\"Catalogue export\",\"date\":\"2026-02-01 10:00:00\",\"log\":\"\"},{\"author\":\"Catalogue export\",\"date\":\"01-02-26 10:00:00\",\"log\":\"\"},{\"author\":\"Catalogue export\",\"date\":\"01-02-26 10:00:00\",\"log\":\"\"}]}",
+      "canonicalBytes": 213,
+      "canonicalSha256": "b680d99c253e0e79f67ec1d7f7e4bb1f9b90a17afaa764864697d2e90b20dda0"
+    },
+    {
+      "name": "version markers: an entry whose log becomes empty stays, and changes with it",
+      "input": "{\"changes\":[{\"log\":\"@version=1.0;\"}],\"title\":\"x\"}",
+      "canonical": "{\"changes\":[{\"log\":\"\"}],\"title\":\"x\"}",
+      "canonicalBytes": 36,
+      "canonicalSha256": "9008a483c576696fdb52a3d69163282c4784332c5cd6280504f2c05e7643ed62"
+    }
+  ],
+  "invalidH5pJson": [
+    {
+      "name": "a key twice in one object",
+      "input": "{\"a\":1,\"a\":2}"
+    },
+    {
+      "name": "not an object",
+      "input": "[1,2]"
+    },
+    {
+      "name": "not JSON",
+      "input": "{\"a\":}"
+    },
+    {
+      "name": "an unpaired surrogate escape",
+      "input": "{\"a\":\"\\ud800\"}"
+    },
+    {
+      "name": "deeper than the shared depth limit: a document 257 levels deep",
+      "input": "{\"title\":\"Depth limit\",\"changes\":[{\"log\":\"author data at the limit\",\"author\":\"A\",\"data\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}]}"
+    }
+  ],
+  "fingerprints": [
+    {
+      "name": "a package: content/content.json and directory entries left out",
+      "files": [
+        {
+          "path": "h5p.json",
+          "text": "{\"title\":\"Book ს\",\"mainLibrary\":\"H5P.Column\",\"language\":\"und\",\"authorComments\":\"@id=0f4ad7b0-6f43-4a4e-9a49-2b1c4dbe0c6a;\",\"preloadedDependencies\":[{\"machineName\":\"H5P.Column\",\"majorVersion\":1,\"minorVersion\":17}]}"
+        },
+        {
+          "path": "content/",
+          "text": ""
+        },
+        {
+          "path": "content/content.json",
+          "text": "{\"chapters\":[]}"
+        },
+        {
+          "path": "content/images/a.png",
+          "text": "png-bytes"
+        },
+        {
+          "path": "H5P.Column-1.17/library.json",
+          "text": "{\"machineName\":\"H5P.Column\"}"
+        }
+      ],
+      "fingerprint": "fp2:57dba76bb8ef180bde4ed908bdc90acc4976f28a1007e3b00af56ef234260652"
+    },
+    {
+      "name": "the same package with other content JSON: the same fingerprint",
+      "files": [
+        {
+          "path": "h5p.json",
+          "text": "{\"title\":\"Book ს\",\"mainLibrary\":\"H5P.Column\",\"language\":\"und\",\"authorComments\":\"@id=0f4ad7b0-6f43-4a4e-9a49-2b1c4dbe0c6a;\",\"preloadedDependencies\":[{\"machineName\":\"H5P.Column\",\"majorVersion\":1,\"minorVersion\":17}]}"
+        },
+        {
+          "path": "content/",
+          "text": ""
+        },
+        {
+          "path": "content/content.json",
+          "text": "{\"chapters\":[1]}"
+        },
+        {
+          "path": "content/images/a.png",
+          "text": "png-bytes"
+        },
+        {
+          "path": "H5P.Column-1.17/library.json",
+          "text": "{\"machineName\":\"H5P.Column\"}"
+        }
+      ],
+      "fingerprint": "fp2:57dba76bb8ef180bde4ed908bdc90acc4976f28a1007e3b00af56ef234260652"
+    },
+    {
+      "name": "the same package re-exported with a version stamp and escaped non-ASCII: the same fingerprint",
+      "files": [
+        {
+          "path": "h5p.json",
+          "text": "{\"title\":\"Book \\u10e1\",\"mainLibrary\":\"H5P.Column\",\"language\":\"und\",\"authorComments\":\"@id=0f4ad7b0-6f43-4a4e-9a49-2b1c4dbe0c6a;\",\"preloadedDependencies\":[{\"machineName\":\"H5P.Column\",\"majorVersion\":1,\"minorVersion\":17}],\"changes\":[{\"date\":\"01-02-26 10:00:00\",\"author\":\"Catalogue export\",\"log\":\"@version=1.2.3;\"}]}"
+        },
+        {
+          "path": "content/",
+          "text": ""
+        },
+        {
+          "path": "content/content.json",
+          "text": "{\"chapters\":[]}"
+        },
+        {
+          "path": "content/images/a.png",
+          "text": "png-bytes"
+        },
+        {
+          "path": "H5P.Column-1.17/library.json",
+          "text": "{\"machineName\":\"H5P.Column\"}"
+        }
+      ],
+      "fingerprint": "fp2:57dba76bb8ef180bde4ed908bdc90acc4976f28a1007e3b00af56ef234260652"
+    },
+    {
+      "name": "a changed media file: another fingerprint",
+      "files": [
+        {
+          "path": "h5p.json",
+          "text": "{\"title\":\"Book ს\",\"mainLibrary\":\"H5P.Column\",\"language\":\"und\",\"authorComments\":\"@id=0f4ad7b0-6f43-4a4e-9a49-2b1c4dbe0c6a;\",\"preloadedDependencies\":[{\"machineName\":\"H5P.Column\",\"majorVersion\":1,\"minorVersion\":17}]}"
+        },
+        {
+          "path": "content/",
+          "text": ""
+        },
+        {
+          "path": "content/content.json",
+          "text": "{\"chapters\":[]}"
+        },
+        {
+          "path": "content/images/a.png",
+          "text": "other-bytes"
+        },
+        {
+          "path": "H5P.Column-1.17/library.json",
+          "text": "{\"machineName\":\"H5P.Column\"}"
+        }
+      ],
+      "fingerprint": "fp2:60c00eb32ace39472ed6c3b49ec2011c5ad7d575f6dcccb561dafda55681f28d"
+    }
+  ]
+}

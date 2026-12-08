@@ -24,11 +24,13 @@ async function fixture(t) {
     H5P_LIBRARIES_DIR: libraries,
     H5P_HOST_UPLOAD_TMP_DIR: path.join(root, 'uploads')
   });
+  // A media fixture under the book root's name: the save routes create
+  // nothing else (src/root-library.ts).
   await writeLibrary(
     libraries,
-    'H5P.ReviewMedia-1.0',
+    'VMB.InteractiveBook-1.0',
     {
-      machineName: 'H5P.ReviewMedia',
+      machineName: 'VMB.InteractiveBook',
       title: 'Media fixture',
       majorVersion: 1,
       minorVersion: 0,
@@ -44,7 +46,7 @@ async function fixture(t) {
           name: 'child',
           type: 'library',
           optional: true,
-          options: ['H5P.ReviewMedia 1.0']
+          options: ['VMB.InteractiveBook 1.0']
         }
       ])
     }
@@ -63,7 +65,7 @@ async function fixture(t) {
       ),
     save: (params, id, options = {}) => {
       const body = {
-        library: 'H5P.ReviewMedia 1.0',
+        library: 'VMB.InteractiveBook 1.0',
         params,
         metadata: { title: 'Example', license: 'U' }
       };
@@ -138,7 +140,7 @@ test('upload preflight counts unsaved, nested and own pasted media and ignores r
           'POST',
           `${CORE}/api/v1/content/${id}/check-media-size`,
           {
-            library: 'H5P.ReviewMedia 1.0',
+            library: 'VMB.InteractiveBook 1.0',
             metadata: {},
             params,
             incomingBytes
@@ -148,7 +150,7 @@ test('upload preflight counts unsaved, nested and own pasted media and ignores r
       const params = {
         image: { path: `${first}#tmp`, mime: 'image/png' },
         child: {
-          library: 'H5P.ReviewMedia 1.0',
+          library: 'VMB.InteractiveBook 1.0',
           params: {
             audio: [{ path: `${second}#tmp`, mime: 'audio/mpeg' }],
             video: [
@@ -224,7 +226,7 @@ test('upload preflight counts unsaved, nested and own pasted media and ignores r
         'POST',
         `${CORE}/api/v1/generated-content`,
         {
-          library: 'H5P.ReviewMedia 1.0',
+          library: 'VMB.InteractiveBook 1.0',
           metadata: { title: 'Large', license: 'U' },
           params: { audio: [{ path: `${oversized}#tmp`, mime: 'audio/mpeg' }] }
         },
@@ -261,7 +263,7 @@ test('preflight counts ordinary local media in dotted directories before and aft
           'POST',
           `${CORE}/api/v1/content/${id}/check-media-size`,
           {
-            library: 'H5P.ReviewMedia 1.0',
+            library: 'VMB.InteractiveBook 1.0',
             params,
             metadata: {},
             incomingBytes
@@ -304,7 +306,7 @@ test('expired media can be replaced one file at a time while saves remain atomic
     audio,
     image: { path: `${expiredImage}#tmp`, mime: 'image/png' },
     child: {
-      library: 'H5P.ReviewMedia 1.0',
+      library: 'VMB.InteractiveBook 1.0',
       params: {
         video: [{ path: `${expiredVideo}#tmp`, mime: 'video/mp4' }]
       }
@@ -318,7 +320,7 @@ test('expired media can be replaced one file at a time while saves remain atomic
           'POST',
           `${CORE}/api/v1/content/${original.contentId}/check-media-size`,
           {
-            library: 'H5P.ReviewMedia 1.0',
+            library: 'VMB.InteractiveBook 1.0',
             params,
             metadata: {},
             incomingBytes
@@ -381,7 +383,7 @@ test('preflight tolerates temporary expiry during measurement but propagates oth
           'POST',
           `${CORE}/api/v1/content/new/check-media-size`,
           {
-            library: 'H5P.ReviewMedia 1.0',
+            library: 'VMB.InteractiveBook 1.0',
             params: { image: { path: `${file}#tmp`, mime: 'image/png' } },
             metadata: {},
             incomingBytes: 10
@@ -464,7 +466,7 @@ test('saved media remains reusable after temp expiry; pasted, nested and remote 
   const pasted = await save(
     {
       child: {
-        library: 'H5P.ReviewMedia 1.0',
+        library: 'VMB.InteractiveBook 1.0',
         params: {
           image: {
             path: `../${original.contentId}/${first}`,
@@ -515,7 +517,7 @@ async function pasteFixture(t) {
         'PATCH',
         `${CORE}/api/v1/content/${id}`,
         {
-          library: 'H5P.ReviewMedia 1.0',
+          library: 'VMB.InteractiveBook 1.0',
           metadata: { title: 'Pasted', license: 'U' },
           params
         },
@@ -638,7 +640,10 @@ test('a save copies another book only from a source the request names', async (t
           }
         },
         {
-          child: { library: 'H5P.ReviewMedia 1.0', params: imageAt(reference) }
+          child: {
+            library: 'VMB.InteractiveBook 1.0',
+            params: imageAt(reference)
+          }
         },
         imageAt(`${reference}#tmp`),
         // YouTube's mime type must not pass for an external URL here.
@@ -795,7 +800,7 @@ test('generation takes no paste sources: the header means nothing there', async 
         'POST',
         `${CORE}/api/v1/generated-content`,
         {
-          library: 'H5P.ReviewMedia 1.0',
+          library: 'VMB.InteractiveBook 1.0',
           metadata: { title: 'Generated', license: 'U' },
           params: imageAt(`../content/${sourceId}/${file}`)
         },
@@ -861,7 +866,7 @@ test('the upload preflight opens no other book but still counts its own', async 
           'POST',
           `${CORE}/api/v1/content/${id}/check-media-size`,
           {
-            library: 'H5P.ReviewMedia 1.0',
+            library: 'VMB.InteractiveBook 1.0',
             metadata: {},
             params: imageAt(reference),
             incomingBytes: 0
@@ -910,7 +915,7 @@ test('the upload preflight opens no other book but still counts its own', async 
 
 test('content on a library version that is not installed can still be replaced, keeping its referenced media', async (t) => {
   const { tenant, editor, save } = await fixture(t);
-  // Stored by another installation on H5P.ReviewMedia 0.9, which this host
+  // Stored by another installation on VMB.InteractiveBook 0.9, which this host
   // lacks: h5p-server's update scans the stored parameters with that
   // version's semantics, which cannot be read.
   const id = '41';
@@ -921,11 +926,11 @@ test('content on a library version that is not installed can still be replaced, 
     JSON.stringify({
       title: 'Old',
       language: 'en',
-      mainLibrary: 'H5P.ReviewMedia',
+      mainLibrary: 'VMB.InteractiveBook',
       embedTypes: ['iframe'],
       license: 'U',
       preloadedDependencies: [
-        { machineName: 'H5P.ReviewMedia', majorVersion: 0, minorVersion: 9 }
+        { machineName: 'VMB.InteractiveBook', majorVersion: 0, minorVersion: 9 }
       ]
     })
   );

@@ -211,6 +211,45 @@ builds it wrongly.
 **Revisit when** anything other than one trusted proxy can reach the host, or
 the host gets a permission model of its own: then it decides this itself.
 
+### Content stored on another root library keeps it
+
+A new content is a book — `VMB.InteractiveBook` — and the save routes refuse
+any other main library (`src/root-library.ts`), but a content stored before
+the rule (a stock `H5P.InteractiveBook`) opens, upgrades and saves on its own
+root, and may move to the book. Refusing its saves would lock such books
+until they are migrated, which happens at the owner's choice: the embedder
+converts a stock book when it is imported again, and
+`npm run migrate:root-to-vmb` converts the stored ones in place (USAGE.md,
+"Migrating stored books to the book root"). Nor does the
+editor page's content-type list (`GET /h5p/ajax?action=libraries`) shrink
+to the book: the page only hides the menu, because the vendored editor's
+save upgrades the content to the newest version of its main library that
+this list names (`getContent`), and a list without the stored root would
+silently stop that upgrade for exactly these books. The import routes stay
+unrestricted: the embedder stores its catalogue preview copies through them
+as published, and converts an author's stock book itself.
+
+**Revisit when** the stored content on other roots has been migrated, or
+the owner decides such books may no longer be saved: then
+`assertSaveRoot` drops the stored-root exception.
+
+### The book-root migration writes outside `mutateContent`
+
+`scripts/migrate-root-to-vmb.mjs` rewrites a stored book's `h5p.json` and
+`content.json` under the tenant's exclusive content lock, each file through a
+temporary file and a rename, instead of a journalled transaction. A
+transaction would record an operation the embedder then accounts as usage,
+for a change of a few bytes the author did not make; the lock is what keeps
+the host's own readers and writers from meeting a half-written book, and the
+order (`content.json`, then `h5p.json`, the candidate test reading
+`h5p.json`) makes a crash between the two leave a book the next run converts
+again. The copies in the run's backup directory replace the transaction's
+backup.
+
+**Revisit when** a migration has to change more than these two files, or
+the embedder must learn of the change (then: a journalled mutation with its
+own usage reason).
+
 ### The upload preflight does not count media pasted from another book
 
 `check-media-size` answers `0` bytes for a reference to another book
@@ -290,6 +329,184 @@ carry every file twice. The cache is rebuilt on demand and safe to delete.
 **Revisit when** disk per tenant must be bounded: then the cache needs a size
 cap with eviction, or its size added to the tenant's usage report.
 
+### The source snapshot token is computed from the inputs of the export
+
+A publication pins its export to a token over the stored files, the library
+files the export packs and the versions of this host and of h5p-server
+(`src/publication-snapshot.ts`), not over the exported archive. h5p-server
+renames a referenced content path of 255 characters or more to a random
+short name on every export, so a token over the archive would never match
+twice for such a book. The archive fingerprint has to equal the catalogue's,
+which fingerprints what it receives — so for such a book it differs from one
+export to the next: the preflight answers `fingerprintStable: false` and no
+fingerprint, the catalogue sees a changed base and requires a new minor, and
+a content-only publication answers `409 archive-changed`. The book still
+publishes, as a whole package.
+
+The preflight builds no package: it derives the fingerprint, the entries and
+the sizes from the snapshot's per-file hashes and from what h5p-server's
+exporter does with them — it copies every file byte for byte and writes
+`h5p.json` as `JSON.stringify` of the parsed stored file, which is why the
+preflight canonicalizes that re-serialization and not the stored bytes (a
+key named twice, `1e5`, escapes and indentation all come out of the export
+changed). A referenced long path is renamed with h5p-server's own
+functions, so the names and `content.json` the limits are judged by are the
+export's but for the 8 random characters of each new name. The size is an
+upper bound (`exportSizeBound`): the exact one is the pinned download's
+`Content-Length`. The content JSON of a content-only publication
+(`GET …/content-json`) is answered from the same derivation, without a
+package either: the parsed stored parameters written back by
+`JSON.stringify`, after the same renames, are byte for byte the export's
+`content/content.json` — the catalogue publishes those bytes over the base
+it holds, so they have to be. Where the export would rename a file of the
+snapshot the route has nothing to answer (`409 archive-changed`); a renamed
+reference to a path that is no file leaves the fingerprint stable, and the
+answer then carries a random name of its own, as each export would. Tests
+pin the derived fingerprint and the content JSON
+against the real exporter (`test/publication-snapshot.test.js`); an
+h5p-server upgrade that changes what it writes changes the token, so a
+preflight never vouches for another exporter's package, and the catalogue —
+which fingerprints what it receives — stays the authority either way. No
+library lock exists: libraries change only with the host stopped
+(`src/h5p/editor.ts`, `provision:libraries` under the instance lock), and a
+replaced one changes the token.
+
+A file name with a backslash is refused (`422 publication-package-invalid`)
+rather than mirrored: h5p-server's ZIP writer turns it into a `/`, so the
+package would carry another file than the snapshot names, or two files under
+one name. The host's `h5p.json` parser accepts nesting up to the catalogue's
+fingerprint depth (256, the root at level 1), the limit the catalogue uses
+for every read of `h5p.json` — the document, each entry of `changes` it
+re-parses while fingerprinting and its manifest reader. The shared fixture
+pins the exact limit for the fingerprint on both sides: a document exactly
+256 levels deep is read, one 257 levels deep is refused
+(`422 publication-package-invalid`), and a document of depth 123 whose root
+`changes` entry, parsed on its own, has depth 121 keeps the catalogue from
+returning to the 64 it used for those entries before. The catalogue runs the
+fixture through its fingerprint only, not through its manifest reader, so a
+change of the limit is made on both sides and in the fixture together.
+
+h5p-server's exporter offers no way to stop it. Every file it opens is
+therefore tracked (`src/export-reads.ts`): a cancellation, a read error or a
+write error destroys what it opened and makes it fail on the next file it
+asks for, so it ends promptly. The route waits for that end before it
+answers, and gives the shared content lock and the slot back with the
+answer, so a save never replaces a file the exporter is about to open (S-02:
+a cancellation waits for the local work it started). The answer is not
+raced against the deadline: local IO that never returns — a volume that
+stopped answering — keeps the request, its lock and its slot until it does,
+and the embedder's own wait ends its side. Answering such a request at the
+deadline while the work went on took a second bookkeeping of what the late
+work still owned (its file, its slot, its lock); a volume in that state
+needs an operator anyway, and the alerting sees it: the deadline is logged
+at `error` when it passes ("Publication export passed its deadline …"),
+not only with the answer, which then never comes. A file that fails to
+read fails the export instead of crashing the process, in a plain download
+as well.
+
+**Revisit when** h5p-server's exporter becomes byte-stable for long paths,
+writes `h5p.json` other than by `JSON.stringify`, can be cancelled, or
+libraries can change while the host runs.
+
+### A mutation's source snapshot is read after it, under its lock, and not journalled
+
+A mutation asked for its source snapshot (`X-Source-Snapshot: want`, stage
+H) reads it once the write is published, still under the mutation's own
+exclusive content lock (`mutateContent`'s `inspect`), not from the
+transaction's staged copy, and the journal does not record it. Under the
+lock nothing can change the content between the write and the read, so the
+snapshot is the write's own state; reading the live directory keeps
+`sourceSnapshot()` the one function the preflight and the exports use, and
+the journal's record format and operation fingerprints stay as they were — a
+key replays whether or not a retry asks for the snapshot.
+
+A key replayed from a completed record therefore answers no snapshot
+(`source-snapshot-replayed`): the write it repeats may lie behind a later
+one that replaced a media file under the same parameters — the one change
+the revision does not see — and nothing on disk tells the two states apart
+any more. The embedder reads the current snapshot as a step of its own
+(`GET …/source-snapshot`), knowing it is the working copy as it is now, not
+the replayed write's.
+
+A crash does not change that in practice: the journal's recovery
+(`recoverTransactions`, run at start and by the first lock taken after a
+writer died or the on-disk repair flag was raised) publishes every
+`prepared` record before any request runs, so the replay finds it `done`
+and answers `source-snapshot-replayed` too. Only a record still `prepared` when the replay itself reaches it — no
+recovery ran in between — is published by that replay and answers its
+snapshot like a fresh write. The record kept by `GET /api/v1/operations/:id`
+has no snapshot fields at all; an embedder reads their absence on a
+non-deletion answer as `source-snapshot-replayed`.
+
+The token also covers the versions of this host and of h5p-server and the
+bytes of every library the export packs, so it changes with every host
+release or library provisioning although the book did not. The content
+`revision` narrows that down for an embedder comparing it with a stored
+source's, but cannot settle it: the same revision with another token is
+another host or library version — or a media file replaced since, which the
+revision does not see. Sending the source again is the remedy for both.
+
+The library half of the token is hashed again on every snapshot, under the
+exclusive lock, although libraries change only with the host stopped: a
+cache of library hashes by name would replace that evidence with trust in
+the provisioning discipline, and one keyed by file identity needs the file
+paths h5p-server's library storage keeps to itself. A book's libraries are
+small next to its media, which are hashed in the same pass anyway.
+
+The snapshot takes no publication slot. It writes nothing to disk, the
+tenant's writes are serialized by the same lock, and the write before it
+(directory walk, clone, fsync) is not bounded across tenants either; a slot
+— one per tenant, held by a pinned download until its body is read — taken
+before the write would refuse saves while the tenant publishes, and one
+taken after it could not refuse anything. Its timeout is a cancellation
+budget like the rest of the write: checked between phases and within the
+hashing of a file, it does not cut short a file read that never returns.
+
+The host has no switch for stage H: the snapshot is opt-in per request, and
+an embedder that does not ask pays nothing.
+
+**Revisit when** a replay has to answer exactly the recorded write's snapshot
+(then record it in the journal at the write, from the staged copy), or the
+hashing under the exclusive lock delays a tenant's other writes, or many
+tenants' hashing at once strains the volume, in practice — measure the
+library half before reaching for a cache of its hashes.
+
+### Only the pinned download checks disk space, once, and reserves none
+
+The pinned download — the one publication export that writes a package —
+reads the free space of the export directory's volume once before it
+writes and refuses when an upper bound of its package would leave less than
+`H5P_HOST_EXPORT_MIN_FREE_BYTES`. Nothing is reserved: a package another
+export is still writing is not counted against the next one, and the writer
+is not stopped at its bound. The slots bound how many packages are written
+at once (`H5P_HOST_PUBLICATION_EXPORT_SLOTS`, one per tenant), the margin is
+sized for them, and a volume that fills up all the same answers `503
+editor-staging-busy` with `Retry-After: 120` from the failed write, like the
+check, instead of a masked `500` — the tracked reservations and the bounded
+writer guarded a case the margin and that answer already cover. The plain
+download, a package import (unpacked in the OS temp directory) and an editor
+upload (staged under the per-tenant budget, `H5P_HOST_MAX_TEMP_BYTES`) check
+nothing against the volume: a bound for them would cost a walk of the book
+or of the package before every download or import, and they were never
+admitted by volume space.
+
+**Revisit when** concurrent pinned downloads, plain downloads or imports of
+large books fill the volume in practice: then they need a cheap size bound
+counted in shared reservations.
+
+### The host's ArchiveReadPolicy check is advisory and partial
+
+The preflight names the catalogue's `ArchiveReadPolicy` limits an export
+already exceeds — entries, entry and total inflated bytes, `content.json`,
+path depth and length — but does not unpack raw archives (`vmbraw`) or check
+their limits, and refuses nothing for them. The catalogue measures every
+package itself and is the authority; the host's copy of the provisional
+values (`archiveReadPolicy` in `src/publication-snapshot.ts`) only spares an
+upload the catalogue would refuse.
+
+**Revisit when** the catalogue fixes the policy's values (a new policy
+version): copy them, together with the version.
+
 ## Looks like a bug, is not
 
 Host code — each has a comment at the spot:
@@ -315,8 +532,9 @@ Host code — each has a comment at the spot:
 - `acquireShared` checks for a writer, marks itself, then checks again: that
   is the protocol ("mark first, then look again"), not a duplicate.
 - Reads under `/api/v1/content/…` and `/h5p/params/…` hold the shared
-  content lock in the middleware of `src/app.ts`; the download route takes
-  its own.
+  content lock in the middleware of `src/app.ts`; the download,
+  publication-preflight, content-json and source-snapshot routes take their
+  own.
 - A content upgrade that loses its race against `UPGRADE_TIMEOUT_MS` (or
   the serialization watchdog for a save-time upgrade) keeps
   running unobserved; its result is discarded and the next click (the next
@@ -382,6 +600,13 @@ Upstream behaviour the host relies on:
 
 - h5p-server's `ContentFileScanner` strips the `#tmp` suffix from file
   references, so a missing temporary file is reported by its plain name.
+- h5p-server's ZIP writer (yazl 2.5) writes every entry name as UTF-8 bytes
+  and sets the UTF-8 flag (general purpose bit 11) on every entry, in the
+  local header and in the central directory, whatever the name. The
+  catalogue refuses, as ambiguous, a package whose name outside ASCII has
+  neither that flag nor an agreeing Unicode Path extra field, so every
+  export — plain or pinned — depends on it
+  (`test/publication-snapshot.test.js` pins both).
 - The library storage is wrapped in h5p-server's `CachedLibraryStorage`
   (`src/h5p/editor.ts`), so installed-library listings on every edit page
   are cached, not read from disk.

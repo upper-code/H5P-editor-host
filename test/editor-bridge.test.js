@@ -8,8 +8,17 @@ const { mixedUpgradeVersions } = require('./fixtures/upgrade-libraries');
 
 // An answer the host really sent, as opposed to a transport failure:
 // `respond(async () => rejected(409))` makes the stubbed fetch report a status.
-function rejected(status, body = {}) {
-  return { __status: status, __body: body };
+// `headers`: response headers by lower-case name (`retry-after`).
+function rejected(status, body = {}, headers = {}) {
+  return { __status: status, __body: body, __headers: headers };
+}
+
+// An embedder's streamed save answer (stage H): `200 application/x-ndjson`
+// with `events` one per line. `chunks`: the body is read as a stream in
+// pieces of that many characters (lines split across them), else as text;
+// `breaks`: the stream fails after the events, as a dropped connection does.
+function streamed(events, { chunks, breaks = false } = {}) {
+  return { __stream: events, __chunks: chunks, __breaks: breaks };
 }
 
 // Polls `notifications` (a plain synchronous array `window.parent.postMessage`
@@ -344,6 +353,7 @@ async function bridge(options = {}) {
     // work with the getRandomValues-only object too (`options.crypto`).
     crypto: 'crypto' in options ? options.crypto : nodeCrypto.webcrypto,
     AbortController,
+    TextDecoder,
     setTimeout(fn, ms) {
       const id = setTimeout(fn, ms);
       if (typeof id?.unref === 'function') id.unref();
@@ -452,10 +462,60 @@ async function bridge(options = {}) {
           headers: options.headers
         });
         const value = await saveResponse();
+        if (value?.__stream) {
+          const text = value.__stream
+            .map((event) =>
+              typeof event === 'string' ? event : JSON.stringify(event)
+            )
+            .join('\n');
+          const pieces = [];
+          for (let at = 0; at < text.length; at += value.__chunks || 1) {
+            pieces.push(text.slice(at, at + (value.__chunks || 1)));
+          }
+          const encoder = new TextEncoder();
+          return {
+            ok: true,
+            status: 200,
+            headers: {
+              get: (name) =>
+                name.toLowerCase() === 'content-type'
+                  ? 'application/x-ndjson; charset=utf-8'
+                  : null
+            },
+            body: value.__chunks
+              ? {
+                  getReader() {
+                    return {
+                      async read() {
+                        if (pieces.length) {
+                          return {
+                            done: false,
+                            value: encoder.encode(pieces.shift())
+                          };
+                        }
+                        if (value.__breaks) {
+                          throw new TypeError('network error');
+                        }
+                        return { done: true, value: undefined };
+                      },
+                      releaseLock() {}
+                    };
+                  }
+                }
+              : undefined,
+            text: async () => {
+              if (value.__breaks) throw new TypeError('network error');
+              return text;
+            }
+          };
+        }
         if (value?.__status) {
           return {
             ok: false,
             status: value.__status,
+            headers: {
+              get: (name) => value.__headers?.[name.toLowerCase()] ?? null
+            },
             // `__body: 'fails'` breaks off while the body is read,
             // `'hangs'` never delivers it.
             text:
@@ -465,7 +525,7 @@ async function bridge(options = {}) {
                   }
                 : value.__body === 'hangs'
                   ? () => new Promise(() => {})
-                  : async () => JSON.stringify(value.__body)
+                  : async () => value.__raw ?? JSON.stringify(value.__body)
           };
         }
         return {
@@ -4971,3 +5031,593 @@ for (const search of [
     assert.equal(host.element('host-upgrade-button').textContent, 'Upgrade');
   });
 }
+
+// The host's answer a streamed save carries in its `saved`/`success`/`error`
+// events.
+/** A value of the page's realm as a plain one of the test's. */
+const plain = (value) => JSON.parse(JSON.stringify(value));
+
+const STORED = {
+  contentId: '7',
+  operationId: '1b4e28ba-2fa1-11d2-883f-0016d3cca427',
+  revision: 'rev-streamed',
+  bookId: null,
+  savedBytes: 10,
+  deltaBytes: 10
+};
+
+test('a streamed save answer is read to its success: progress is passed on, and saved carries the stored source as sourceSave', async () => {
+  for (const chunks of [undefined, 7]) {
+    const host = await bridge();
+    host.respond(async () =>
+      streamed(
+        [
+          { type: 'progress', phase: 'mutation' },
+          { type: 'saved', save: STORED },
+          { type: 'progress', phase: 'upload', bytes: 512, totalBytes: 1024 },
+          'not json — ignored',
+          {
+            type: 'success',
+            save: STORED,
+            source: { stateToken: 'state-2', saveId: 'save-1' }
+          }
+        ],
+        { chunks }
+      )
+    );
+    host.save();
+    await waitForNotification(
+      host.notifications,
+      (message) => message.type === 'saved'
+    );
+    const progress = host.notifications.filter(
+      (message) => message.type === 'save-progress'
+    );
+    assert.deepEqual(
+      progress.map(({ phase, bytes, totalBytes }) => ({
+        phase,
+        bytes,
+        totalBytes
+      })),
+      [
+        { phase: 'mutation', bytes: undefined, totalBytes: undefined },
+        { phase: 'upload', bytes: 512, totalBytes: 1024 }
+      ]
+    );
+    const saved = host.notifications.at(-1);
+    assert.equal(saved.type, 'saved');
+    assert.equal(saved.revision, 'rev-streamed');
+    assert.equal(saved.operationId, STORED.operationId);
+    assert.deepEqual(plain(saved.sourceSave), {
+      stateToken: 'state-2',
+      saveId: 'save-1',
+      outcome: 'stored'
+    });
+    // The next save is conditioned on the stored revision, under a new key.
+    const firstKey = host.requests[0].headers['idempotency-key'];
+    host.respond(async () => ({ ...STORED, revision: 'rev-next' }));
+    host.save();
+    await host.tick();
+    assert.equal(host.requests.length, 2);
+    assert.equal(host.requests[1].headers['if-match'], 'rev-streamed');
+    assert.notEqual(host.requests[1].headers['idempotency-key'], firstKey);
+    assert.equal(host.notifications.at(-1).sourceSave, undefined);
+    assert.equal(host.notifications.at(-1).source, 'h5p-editor-host');
+  }
+});
+
+test('a stored save whose source failed is saved, with the failure, and its operation is settled', async () => {
+  const host = await bridge();
+  host.respond(async () =>
+    streamed([
+      { type: 'saved', save: STORED },
+      {
+        type: 'error',
+        code: 'storageUnavailable',
+        message: 'The book was saved here but not in the storage.',
+        status: 503,
+        localSaved: true,
+        save: STORED,
+        retryAfterSeconds: 30,
+        data: { phase: 'upload' }
+      }
+    ])
+  );
+  host.save();
+  await waitForNotification(
+    host.notifications,
+    (message) => message.type === 'saved' || message.type === 'error'
+  );
+  const saved = host.notifications.at(-1);
+  assert.equal(saved.type, 'saved');
+  assert.equal(saved.revision, 'rev-streamed');
+  assert.deepEqual(plain(saved.sourceSave), {
+    outcome: 'failed',
+    code: 'storageUnavailable',
+    message: 'The book was saved here but not in the storage.',
+    retryAfterSeconds: 30,
+    data: { phase: 'upload' }
+  });
+  // The write is not sent again: the next save is a new one on its revision.
+  host.respond(async () => ({ ...STORED, revision: 'rev-next' }));
+  host.save();
+  await host.tick();
+  assert.equal(host.requests.length, 2);
+  assert.equal(host.requests[1].headers['if-match'], 'rev-streamed');
+  assert.notEqual(
+    host.requests[1].headers['idempotency-key'],
+    host.requests[0].headers['idempotency-key']
+  );
+});
+
+test('a streamed refusal of the save is an error with its status: a verdict drops the operation, a 5xx keeps it', async () => {
+  const host = await bridge();
+  host.respond(async () =>
+    streamed([
+      { type: 'progress', phase: 'marker' },
+      {
+        type: 'error',
+        code: 'editorSourceConflict',
+        message: 'Another administrator saved this book.',
+        status: 409,
+        localSaved: false
+      }
+    ])
+  );
+  host.save();
+  await waitForNotification(
+    host.notifications,
+    (message) => message.type === 'error'
+  );
+  let error = host.notifications.at(-1);
+  assert.equal(error.type, 'error');
+  assert.equal(error.status, 409);
+  assert.equal(error.code, 'editorSourceConflict');
+  assert.match(error.message, /Another administrator/);
+
+  host.respond(async () =>
+    streamed([{ type: 'error', code: 'hostUnavailable', localSaved: false }])
+  );
+  host.save();
+  await host.tick();
+  await host.tick();
+  error = host.notifications.at(-1);
+  assert.equal(error.type, 'error');
+  assert.equal(error.status, 502);
+  // A 409 is a verdict on the body: the next save did not replay it. The 502
+  // keeps its operation: the next save sends it again under its key.
+  assert.notEqual(
+    host.requests[1].headers['idempotency-key'],
+    host.requests[0].headers['idempotency-key']
+  );
+  host.respond(async () => STORED);
+  host.save();
+  await host.tick();
+  assert.equal(
+    host.requests[2].headers['idempotency-key'],
+    host.requests[1].headers['idempotency-key']
+  );
+});
+
+test('a stream that breaks off is an unknown outcome: after saved the save is stored, before it the operation is kept', async () => {
+  const host = await bridge();
+  host.respond(async () =>
+    streamed([{ type: 'saved', save: STORED }, { type: 'progress' }], {
+      chunks: 5,
+      breaks: true
+    })
+  );
+  host.save();
+  await waitForNotification(
+    host.notifications,
+    (message) => message.type === 'saved' || message.type === 'error'
+  );
+  const saved = host.notifications.at(-1);
+  assert.equal(saved.type, 'saved');
+  assert.deepEqual(plain(saved.sourceSave), { outcome: 'unknown' });
+
+  // Without a `saved` event nothing tells that the write was stored.
+  host.respond(async () =>
+    streamed([{ type: 'progress', phase: 'mutation' }], { breaks: true })
+  );
+  host.save();
+  await waitForNotification(
+    host.notifications,
+    (message) => message.type === 'error'
+  );
+  const error = host.notifications.at(-1);
+  assert.equal(error.type, 'error');
+  assert.equal('status' in error, false);
+  assert.match(error.message, /did not finish/);
+  // A stream that simply ends without a final event is the same.
+  host.respond(async () => streamed([{ type: 'progress' }]));
+  host.save();
+  await host.tick();
+  await host.tick();
+  assert.equal(
+    host.requests[2].headers['idempotency-key'],
+    host.requests[1].headers['idempotency-key']
+  );
+  assert.match(host.notifications.at(-1).message, /did not finish/);
+});
+
+test('a success line that does not repeat the save answer uses the saved line', async () => {
+  const host = await bridge();
+  host.respond(async () =>
+    streamed([
+      { type: 'saved', save: STORED },
+      { type: 'success', source: { stateToken: 'state-3' } }
+    ])
+  );
+  host.save();
+  await waitForNotification(
+    host.notifications,
+    (message) => message.type === 'saved'
+  );
+  const saved = host.notifications.at(-1);
+  assert.equal(saved.revision, 'rev-streamed');
+  assert.deepEqual(plain(saved.sourceSave), {
+    stateToken: 'state-3',
+    outcome: 'stored'
+  });
+});
+
+test('a streamed 401 refusal asks for a session renewal, as a JSON one does', async () => {
+  const host = await bridge();
+  host.respond(async () =>
+    streamed([
+      { type: 'progress', phase: 'marker' },
+      { type: 'error', status: 401, localSaved: false, message: 'Sign in.' }
+    ])
+  );
+  host.save();
+  await waitForNotification(
+    host.notifications,
+    (message) => message.type === 'error'
+  );
+  assert.ok(
+    host.notifications.some((message) => message.type === 'session-expired')
+  );
+  // The renewal sends the same operation again.
+  host.respond(async () => STORED);
+  host.renew();
+  await waitForNotification(
+    host.notifications,
+    (message) => message.type === 'saved'
+  );
+  assert.equal(host.requests.length, 2);
+  assert.equal(
+    host.requests[1].headers['idempotency-key'],
+    host.requests[0].headers['idempotency-key']
+  );
+});
+
+test('progress of a save the page gave up on is not posted', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const host = await bridge({ search: '?saveTimeoutMs=30000' });
+  let release;
+  const held = new Promise((resolve) => {
+    release = resolve;
+  });
+  host.respond(async () => {
+    await held;
+    return streamed([
+      { type: 'progress', phase: 'upload' },
+      { type: 'saved', save: STORED }
+    ]);
+  });
+  host.save();
+  await host.tick();
+  t.mock.timers.tick(30_000);
+  await host.tick();
+  assert.equal(host.notifications.at(-1).type, 'error');
+  release();
+  await host.tick();
+  await host.tick();
+  await host.tick();
+  assert.equal(
+    host.notifications.filter((message) => message.type === 'save-progress')
+      .length,
+    0
+  );
+});
+
+test('a replayed save the embedder refuses as busy keeps its operation; a first send refused that way is dropped', async () => {
+  // Stored content, so every send carries the revision it was edited on.
+  const host = await bridge({ contentId: '7' });
+  // The stream breaks off before `saved`: the write may be stored.
+  host.respond(async () =>
+    streamed([{ type: 'progress', phase: 'mutation' }], { breaks: true })
+  );
+  host.save();
+  await waitForNotification(
+    host.notifications,
+    (message) => message.type === 'error'
+  );
+  const firstKey = host.requests[0].headers['idempotency-key'];
+  // Shelf still holds its user lock for that request: the replay is refused
+  // before the host sees it — not a verdict on the body.
+  for (const refusal of [
+    rejected(409, {
+      code: 'storageOperationInProgress',
+      detail: 'Another save of this user is still running.'
+    }),
+    // Any other refusal that asks to try again later is the same, and so
+    // is one whose body never arrived: its code is unknown.
+    rejected(409, { code: 'somethingElse' }, { 'retry-after': '5' }),
+    rejected(409, 'fails'),
+    streamed([
+      {
+        type: 'error',
+        status: 409,
+        code: 'somethingElse',
+        retryAfterSeconds: 5,
+        localSaved: false
+      }
+    ]),
+    streamed([
+      {
+        type: 'error',
+        status: 409,
+        code: 'editorBookIdConflict',
+        localSaved: false
+      }
+    ])
+  ]) {
+    const before = host.notifications.length;
+    host.respond(async () => refusal);
+    host.save();
+    await waitForNotification(
+      host.notifications,
+      (message, index) => index >= before && message.type === 'error'
+    );
+    assert.equal(host.notifications.at(-1).type, 'error');
+    assert.equal(host.notifications.at(-1).status, 409);
+  }
+  // A refusal that named its seconds passes them on.
+  const delays = host.notifications
+    .filter((message) => message.type === 'error' && message.status === 409)
+    .map((message) => message.retryAfterSeconds);
+  assert.deepEqual(delays, [undefined, 5, undefined, 5, undefined]);
+  // The next save still replays the first operation, under its key and on
+  // its revision, and recovers its answer.
+  host.respond(async () => STORED);
+  host.save();
+  await waitForNotification(
+    host.notifications,
+    (message) => message.type === 'saved'
+  );
+  assert.equal(host.requests.length, 7);
+  for (const request of host.requests) {
+    assert.equal(request.headers['idempotency-key'], firstKey);
+    assert.equal(request.headers['if-match'], 'rev-1');
+  }
+
+  // A first send refused as busy stored nothing: it is dropped, and the
+  // next save goes out under a new key on the stored revision.
+  host.respond(async () =>
+    rejected(409, { code: 'storageOperationInProgress' })
+  );
+  host.save();
+  await host.tick();
+  await host.tick();
+  host.respond(async () => ({ ...STORED, revision: 'rev-next' }));
+  host.save();
+  await host.tick();
+  assert.equal(host.requests.length, 9);
+  assert.notEqual(
+    host.requests[8].headers['idempotency-key'],
+    host.requests[7].headers['idempotency-key']
+  );
+  assert.equal(host.requests[8].headers['if-match'], 'rev-streamed');
+});
+
+test('a state that fails before it is sent is reported, and the next save goes out', async () => {
+  const host = await bridge({ contentId: '7' });
+  host.serialize((submit) =>
+    submit({ library: 'H5P.Column 1.18', params: 'not json' })
+  );
+  host.save();
+  await waitForNotification(
+    host.notifications,
+    (message) => message.type === 'error'
+  );
+  assert.equal(host.notifications.at(-1).type, 'error');
+  assert.equal(host.requests.length, 0);
+  host.serialize((submit) =>
+    submit({
+      library: 'H5P.Column 1.18',
+      params: '{"params":{},"metadata":{}}'
+    })
+  );
+  host.respond(async () => STORED);
+  host.save();
+  await waitForNotification(
+    host.notifications,
+    (message) => message.type === 'saved'
+  );
+  assert.equal(host.requests.length, 1);
+  assert.equal(host.requests[0].headers['if-match'], 'rev-1');
+});
+
+test('an unreadable refusal keeps a replayed save once, and is a verdict for a first send', async () => {
+  const host = await bridge({ contentId: '7' });
+  host.respond(async () => streamed([{ type: 'progress' }], { breaks: true }));
+  host.save();
+  await waitForNotification(
+    host.notifications,
+    (message) => message.type === 'error'
+  );
+  const firstKey = host.requests[0].headers['idempotency-key'];
+  // A proxy's HTML page: the code is unknown, so the replay is kept once…
+  host.respond(async () => ({
+    __status: 409,
+    __raw: '<html>Conflict</html>'
+  }));
+  host.save();
+  await host.tick();
+  await host.tick();
+  // …but not again: a refusal that never passes must not hold every later
+  // save back (a JSON array is no answer of the host's either).
+  host.respond(async () => ({ __status: 409, __raw: '[]' }));
+  host.save();
+  await host.tick();
+  await host.tick();
+  host.respond(async () => ({ ...STORED, revision: 'rev-2' }));
+  host.save();
+  await waitForNotification(
+    host.notifications,
+    (message) => message.type === 'saved'
+  );
+  assert.equal(host.requests.length, 4);
+  assert.equal(host.requests[1].headers['idempotency-key'], firstKey);
+  assert.equal(host.requests[2].headers['idempotency-key'], firstKey);
+  assert.notEqual(host.requests[3].headers['idempotency-key'], firstKey);
+  assert.equal(host.requests[3].headers['if-match'], 'rev-1');
+
+  // A first send refused with an unreadable body stored nothing: dropped.
+  host.respond(async () => rejected(409, 'fails'));
+  host.save();
+  await host.tick();
+  await host.tick();
+  host.respond(async () => ({ ...STORED, revision: 'rev-3' }));
+  host.save();
+  await host.tick();
+  assert.equal(host.requests.length, 6);
+  assert.notEqual(
+    host.requests[5].headers['idempotency-key'],
+    host.requests[4].headers['idempotency-key']
+  );
+  assert.equal(host.requests[5].headers['if-match'], 'rev-2');
+});
+
+test('only refusals kept for their unreadable body alone spend the once-only allowance', async () => {
+  const host = await bridge({ contentId: '7' });
+  // The first send's answer is a proxy's 503 page: the write may be stored.
+  host.respond(async () => ({ __status: 503, __raw: '<html>Down</html>' }));
+  host.save();
+  await waitForNotification(
+    host.notifications,
+    (message) => message.type === 'error'
+  );
+  const firstKey = host.requests[0].headers['idempotency-key'];
+  for (const refusal of [
+    // A JSON array as the first unreadable 4xx of the replay: kept.
+    { __status: 409, __raw: '[]' },
+    // Refusals that ask to try later keep it however often they come, also
+    // with an unreadable body.
+    {
+      __status: 409,
+      __raw: '<html>Busy</html>',
+      __headers: { 'retry-after': '5' }
+    },
+    {
+      __status: 409,
+      __raw: '<html>Busy</html>',
+      __headers: { 'retry-after': '5' }
+    }
+  ]) {
+    const before = host.notifications.length;
+    host.respond(async () => refusal);
+    host.save();
+    await waitForNotification(
+      host.notifications,
+      (message, index) => index >= before && message.type === 'error'
+    );
+  }
+  host.respond(async () => STORED);
+  host.save();
+  await waitForNotification(
+    host.notifications,
+    (message) => message.type === 'saved'
+  );
+  assert.equal(host.requests.length, 5);
+  for (const request of host.requests) {
+    assert.equal(request.headers['idempotency-key'], firstKey);
+    assert.equal(request.headers['if-match'], 'rev-1');
+  }
+});
+
+test('a replayed save refused with a readable 409 that names no busy code is dropped', async () => {
+  const host = await bridge({ contentId: '7' });
+  host.respond(async () => streamed([{ type: 'progress' }], { breaks: true }));
+  host.save();
+  await waitForNotification(
+    host.notifications,
+    (message) => message.type === 'error'
+  );
+  host.respond(async () =>
+    rejected(409, { error: 'The content was changed elsewhere.' })
+  );
+  host.save();
+  await host.tick();
+  await host.tick();
+  host.respond(async () => STORED);
+  host.save();
+  await host.tick();
+  assert.equal(host.requests.length, 3);
+  assert.notEqual(
+    host.requests[2].headers['idempotency-key'],
+    host.requests[0].headers['idempotency-key']
+  );
+});
+
+test('a replayed save the host refuses with a verdict is still dropped', async () => {
+  const host = await bridge();
+  host.respond(async () => streamed([{ type: 'progress' }], { breaks: true }));
+  host.save();
+  await waitForNotification(
+    host.notifications,
+    (message) => message.type === 'error'
+  );
+  host.respond(async () => rejected(422, { code: 'paste-source-refused' }));
+  host.save();
+  await host.tick();
+  await host.tick();
+  host.respond(async () => STORED);
+  host.save();
+  await host.tick();
+  assert.equal(host.requests.length, 3);
+  assert.notEqual(
+    host.requests[2].headers['idempotency-key'],
+    host.requests[0].headers['idempotency-key']
+  );
+});
+
+test('a final error that says the write is stored without its answer keeps the operation and names the code', async () => {
+  const host = await bridge();
+  host.respond(async () =>
+    streamed([
+      { type: 'progress', phase: 'mutation' },
+      {
+        type: 'error',
+        code: 'editorSourceUnavailable',
+        message: 'The catalogue could not be reached.',
+        localSaved: true
+      }
+    ])
+  );
+  host.save();
+  await waitForNotification(
+    host.notifications,
+    (message) => message.type === 'error' || message.type === 'saved'
+  );
+  const error = host.notifications.at(-1);
+  assert.equal(error.type, 'error');
+  assert.equal(error.localSaved, true);
+  assert.equal(error.code, 'editorSourceUnavailable');
+  assert.equal('status' in error, false);
+  assert.match(error.message, /was stored, but its answer did not arrive/);
+  // The next save sends the operation again under its key, which the host's
+  // journal answers.
+  host.respond(async () => STORED);
+  host.save();
+  await waitForNotification(
+    host.notifications,
+    (message) => message.type === 'saved'
+  );
+  assert.equal(
+    host.requests[1].headers['idempotency-key'],
+    host.requests[0].headers['idempotency-key']
+  );
+});

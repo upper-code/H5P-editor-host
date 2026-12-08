@@ -62,16 +62,38 @@ export class ContentLockTimeout extends HostError {
 }
 
 /**
+ * The code of the `404` a content route answers for an id the tenant does not
+ * hold. Contract: the embedder tells "the host has no such content" from
+ * every other 404 — an unknown route answers one without a `code` — by it
+ * (docs/USAGE.md, the `DELETE /api/v1/content/:contentId` item), so it
+ * changes only together with the embedder.
+ */
+export const CONTENT_NOT_FOUND_CODE = 'content-not-found';
+
+/**
+ * The one "no such content" answer: `404`, `Content not found.` and the code
+ * above — what `mutateContent` (content-transactions.ts, which is what a
+ * delete of an unknown id answers), the routes of app.ts and
+ * `mapContentNotFound` all throw.
+ */
+export function contentNotFound(): HostError {
+  return new HostError('Content not found.', 404, {
+    code: CONTENT_NOT_FOUND_CODE
+  });
+}
+
+/**
  * Normalizes a "content missing" failure into a clean 404. h5p-server signals a
  * missing content id with an `H5pError` whose `.message` is a raw, unlocalized
  * error id (e.g. `content-file-missing (filename: h5p.json, contentId: 5)`) that
  * the error handler would otherwise echo to the client. Every content route that
  * can hit a missing id passes its error through here so the response is a uniform
- * `Content not found.` instead of leaking h5p-server's internal error ids.
+ * `Content not found.` (`contentNotFound` above) instead of leaking h5p-server's
+ * internal error ids.
  */
 export function mapContentNotFound(error: unknown): unknown {
   if ((error as { httpStatusCode?: number })?.httpStatusCode === 404) {
-    return new HostError('Content not found.', 404);
+    return contentNotFound();
   }
   return error;
 }
